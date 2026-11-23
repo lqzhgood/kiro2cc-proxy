@@ -82,15 +82,15 @@ function OsToggle({
   label: string
 }) {
   return (
-    <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-surface-3 p-0.5" role="group" aria-label={label}>
+    <div className="inline-flex shrink-0 items-center gap-0.5 rounded-[6px] bg-surface-3 bg-track-glass p-0.5" role="group" aria-label={label}>
       {(['unix', 'windows'] as const).map((value) => (
         <button
           key={value}
           type="button"
           onClick={() => onChange(value)}
           aria-pressed={active === value}
-          className={`rounded-[5px] px-2 py-[3px] text-[10.5px] font-semibold transition-colors ${
-            active === value ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:text-ink-2'
+          className={`whitespace-nowrap rounded-[5px] px-2 py-[3px] text-[10.5px] font-semibold transition-colors ${
+            active === value ? 'bg-surface bg-control-glass text-ink shadow-sm' : 'text-ink-3 hover:text-ink-2'
           }`}
         >
           {value === 'unix' ? 'macOS / Linux' : 'Windows'}
@@ -133,8 +133,8 @@ function TerminalWindow({
   }
 
   return (
-    <div className="overflow-hidden rounded-[11px] border-[0.5px] border-hairline bg-surface shadow-panel">
-      <div className="flex h-10 items-center gap-3 border-b-[0.5px] border-hairline bg-surface-2 px-3.5">
+    <div className="overflow-hidden rounded-[11px] border-[0.5px] border-hairline bg-chat-canvas shadow-panel">
+      <div className="flex h-10 items-center gap-3 border-b-[0.5px] border-hairline bg-[color-mix(in_srgb,var(--surface-2)_50%,transparent)] px-3.5">
         <span className="flex items-center gap-1.5" aria-hidden="true">
           {TRAFFIC_LIGHTS.map((color) => (
             <span key={color} className="size-[10px] rounded-full" style={{ backgroundColor: color }} />
@@ -414,7 +414,7 @@ print(resp.choices[0].message.content)`
 
   return (
     <div>
-      <header className="sticky top-0 max-md:top-12 z-20 -mx-9 max-md:-mx-3.5 -mt-7 max-md:mt-0 border-b-[0.5px] border-hairline bg-background px-9 max-md:px-3.5 pb-3 pt-7 max-md:pt-3">
+      <header className="sticky top-0 max-md:top-12 z-20 -mx-9 max-md:-mx-3.5 -mt-7 max-md:mt-0 border-b-[0.5px] border-hairline bg-sticky-canvas px-9 max-md:px-3.5 pb-3 pt-7 max-md:pt-3">
         <div className="flex items-end justify-between gap-4">
           <div className="min-w-0">
             <div className="docs-eyebrow">
@@ -501,10 +501,10 @@ print(resp.choices[0].message.content)`
                       key={key}
                       id={QUICK_STEP_ANCHORS[i]}
                       data-toc-id={QUICK_STEP_ANCHORS[i]}
-                      className="flex scroll-mt-32 flex-col rounded-[11px] border-[0.5px] border-hairline bg-surface p-4 shadow-panel"
+                      className="flex scroll-mt-32 flex-col rounded-[13px] border border-transparent bg-chat-canvas p-4 shadow-panel transition-shadow hover:shadow-pop"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[10px] font-bold tracking-[.14em] text-ink-3">
+                        <span className="inline-flex items-center rounded-[5px] bg-surface-3/80 px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-[.12em] text-ink-3">
                           {t('docs.stepLabel')} 0{i + 1}
                         </span>
                         <StatusBadge label={status.label} tone={status.tone} />
@@ -575,7 +575,7 @@ print(resp.choices[0].message.content)`
                           )}
                           <div className="mt-2.5 space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-[10.5px] font-semibold uppercase tracking-[.07em] text-ink-3">
+                              <span className="whitespace-nowrap text-[10.5px] font-semibold uppercase tracking-[.07em] text-ink-3">
                                 {t('docs.osForClaude')}
                               </span>
                               <OsToggle
@@ -585,7 +585,7 @@ print(resp.choices[0].message.content)`
                               />
                             </div>
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-[10.5px] font-semibold uppercase tracking-[.07em] text-ink-3">
+                              <span className="whitespace-nowrap text-[10.5px] font-semibold uppercase tracking-[.07em] text-ink-3">
                                 {t('docs.osForCodex')}
                               </span>
                               <OsToggle
@@ -641,7 +641,7 @@ print(resp.choices[0].message.content)`
                 </TerminalWindow>
               </div>
 
-              <div className="mt-4 rounded-[11px] border-[0.5px] border-hairline bg-surface p-4 shadow-panel">
+              <div className="mt-4 rounded-[11px] border-[0.5px] border-hairline bg-chat-canvas p-4 shadow-panel">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <h4 className="text-[13px] font-semibold text-ink">{t('docs.ccSwitchTitle')}</h4>
@@ -651,7 +651,7 @@ print(resp.choices[0].message.content)`
                     type="button"
                     disabled={!selectedKey}
                     onClick={handleCcSwitchImport}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[8px] bg-brand px-3 text-[12.5px] font-semibold text-brand-fg transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[8px] bg-brand btn-brand-gradient px-3 text-[12.5px] font-semibold text-brand-fg transition-all hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <ExternalLink className="size-3.5" />
                     {t('docs.ccSwitchLaunch')}
@@ -681,7 +681,7 @@ print(resp.choices[0].message.content)`
           {guides
             .filter((g) => g.section === activeSection)
             .map((g) => (
-              <article key={g.id} id={g.id} className="docs-guide scroll-mt-32">
+              <article key={g.id} id={g.id} className="docs-guide bg-chat-canvas scroll-mt-32">
                 <div className="docs-guide-heading">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">

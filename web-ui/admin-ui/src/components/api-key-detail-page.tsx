@@ -2,12 +2,12 @@
 import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
-import { ChevronDown, RotateCw } from 'lucide-react'
+import { Activity, ArrowDownToLine, ArrowUpFromLine, ChevronDown, Coins, DollarSign, RotateCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Metric, MetricValue, MetricsBar } from '@/components/metrics'
 import { PageHead } from '@/components/page-head'
 import { STATUS_VISUAL, TAG_BASE, type KeyStatus } from '@/components/api-key-row'
-import { CELL, PANEL, PANEL_FOOT, PANEL_TITLE, Pager, TH_BASE } from '@/components/table-kit'
+import { CELL, PANEL, PANEL_FOOT, PANEL_TITLE, Pager, ROW_HOVER, TH_BASE, TableScroll } from '@/components/table-kit'
 import { UsageLogTable, fallbackCredits, formatCost, getModelColor } from '@/components/usage-log-table'
 import { useApiKeys, useAllUsage, useKeyUsageRecords } from '@/hooks/use-credentials'
 import { useIpGeo } from '@/hooks/use-ip-geo'
@@ -109,22 +109,22 @@ export function ApiKeyDetailPage({ keyId, onBack }: ApiKeyDetailPageProps) {
 
       {/* 指标条（设计稿 .metrics）：主值统一 ink 色，费用/积分不再单独染色 */}
       <MetricsBar cols={5}>
-        <Metric label={t('common.statTotalRequests')}>
+        <Metric label={t('common.statTotalRequests')} icon={<Activity />}>
           <MetricValue value={(summary?.totalRequests ?? 0).toLocaleString(localeTag())} />
         </Metric>
-        <Metric label={t('apiKeys.colInputTokens')}>
+        <Metric label={t('apiKeys.colInputTokens')} icon={<ArrowUpFromLine />}>
           <MetricValue value={formatTokenCount(summary?.totalInputTokens ?? 0)} />
         </Metric>
-        <Metric label={t('apiKeys.colOutputTokens')}>
+        <Metric label={t('apiKeys.colOutputTokens')} icon={<ArrowDownToLine />}>
           <MetricValue value={formatTokenCount(summary?.totalOutputTokens ?? 0)} />
         </Metric>
-        <Metric label={t('apiKeys.totalCreditsLabel')}>
+        <Metric label={t('apiKeys.totalCreditsLabel')} icon={<Coins />}>
           <MetricValue
             value={fallbackCredits(summary?.totalCost ?? 0).toFixed(4)}
             unit="cr"
           />
         </Metric>
-        <Metric label={t('apiKeys.totalCostLabel')}>
+        <Metric label={t('apiKeys.totalCostLabel')} icon={<DollarSign />}>
           <MetricValue value={formatCost(summary?.totalCost ?? 0)} />
         </Metric>
       </MetricsBar>
@@ -152,7 +152,7 @@ export function ApiKeyDetailPage({ keyId, onBack }: ApiKeyDetailPageProps) {
           </h3>
           {/* 折叠时保留 DOM 并置 hidden，避免 aria-controls 指向已卸载节点 */}
           <section id={modelBodyId} aria-label={t('apiKeys.byModelTitle')} className={PANEL} hidden={!modelOpen}>
-            <div className="max-h-[42vh] overflow-y-auto">
+            <TableScroll className="max-h-[42vh] overflow-y-auto">
               <table className="w-full border-separate border-spacing-0">
                 <thead>
                   <tr>
@@ -165,7 +165,7 @@ export function ApiKeyDetailPage({ keyId, onBack }: ApiKeyDetailPageProps) {
                 </thead>
                 <tbody className="[&_tr:last-child>td]:border-b-0">
                   {summary.byModel.map((m) => (
-                    <tr key={m.model} className="transition-colors hover:bg-surface-2">
+                    <tr key={m.model} className={ROW_HOVER}>
                       <td className={CELL}>
                         <span className={`font-mono text-[12px] ${getModelColor(m.model)}`}>{m.model}</span>
                       </td>
@@ -188,7 +188,7 @@ export function ApiKeyDetailPage({ keyId, onBack }: ApiKeyDetailPageProps) {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableScroll>
           </section>
         </div>
       )}
@@ -197,9 +197,9 @@ export function ApiKeyDetailPage({ keyId, onBack }: ApiKeyDetailPageProps) {
       <div className="mt-[15px] flex min-h-0 flex-1 flex-col">
         <h3 className={PANEL_TITLE}>{t('common.requestLog')}</h3>
         <section className={`${PANEL} flex min-h-0 flex-1 flex-col`}>
-          <div className="relative min-h-0 flex-1 overflow-y-auto">
+          <TableScroll className="relative min-h-0 flex-1 overflow-y-auto">
             <UsageLogTable records={records} geoMap={geoMap} isLoading={isLoading} />
-          </div>
+          </TableScroll>
 
           {/* 面板脚（设计稿 .panel-foot）：右区计数 + 页码 + 每页条数；服务端分页 */}
           <div className={PANEL_FOOT}>

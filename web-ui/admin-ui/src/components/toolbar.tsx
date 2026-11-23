@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 import { Search, X } from 'lucide-react'
+import { useNowTick } from '@/hooks/use-now-tick'
 
 /**
  * 设计稿 `.toolbar` 系视觉原语（design.md 决策 8）。
@@ -16,8 +17,8 @@ const PLATFORM =
 // 大小写不敏感：UA-CH 返回 'macOS'，旧 API 返回 'MacIntel'
 const SHORTCUT_HINT = /mac|iphone|ipad/i.test(PLATFORM) ? '⌘K' : 'Ctrl K'
 
-function formatAgo(timestamp: number, t: TFunction): string {
-  const diff = Date.now() - timestamp
+function formatAgo(timestamp: number, t: TFunction, nowMs: number = Date.now()): string {
+  const diff = nowMs - timestamp
   if (diff < 0) return t('credentials.justNow')
   const seconds = Math.floor(diff / 1000)
   if (seconds < 60) return t('credentials.secondsAgo', { count: seconds })
@@ -73,9 +74,9 @@ export function SearchBox({
 
   return (
     <label
-      className={`flex h-[31px] ${widthClass} max-md:w-full max-md:min-w-[160px] max-md:flex-1 shrink-0 items-center gap-[7px] rounded-[7px] border border-transparent bg-surface px-2.5 text-ink-3 shadow-hair focus-within:border-brand`}
+      className={`flex h-[32px] ${widthClass} max-md:w-full max-md:min-w-[160px] max-md:flex-1 shrink-0 items-center gap-[7px] rounded-[8px] border border-transparent bg-surface bg-control-glass px-2.5 text-ink-3 shadow-hair transition-shadow focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft`}
     >
-      <Search className="size-[15px] shrink-0" />
+      <Search className="size-[14px] shrink-0" />
       <input
         ref={inputRef}
         value={value}
@@ -89,18 +90,18 @@ export function SearchBox({
           type="button"
           onClick={() => onChange('')}
           aria-label={clearLabel}
-          className="shrink-0 text-ink-3 transition-colors hover:text-ink"
+          className="grid size-4 shrink-0 place-items-center rounded-full bg-surface-3 text-ink-3 transition-colors hover:text-ink"
         >
-          <X className="size-[13px]" />
+          <X className="size-[11px]" />
         </button>
       ) : (
         shortcut && (
-          <span
+          <kbd
             aria-hidden="true"
-            className="shrink-0 rounded-[4px] border border-transparent px-1 py-px font-mono text-[10px] text-ink-3"
+            className="shrink-0 rounded-[5px] border-[0.5px] border-hairline-2 bg-surface-2 px-1.5 py-[1px] font-mono text-[10px] font-medium text-ink-3 shadow-[0_1px_0_var(--hairline)]"
           >
             {SHORTCUT_HINT}
-          </span>
+          </kbd>
         )
       )}
     </label>
@@ -130,7 +131,7 @@ export interface SegmentedProps<T extends string> {
  */
 export function Segmented<T extends string>({ value, onChange, groupLabel, options }: SegmentedProps<T>) {
   return (
-    <div role="radiogroup" aria-label={groupLabel} className="flex shrink-0 max-md:max-w-full max-md:overflow-x-auto gap-0.5 rounded-[8px] bg-surface-3 p-0.5">
+    <div role="radiogroup" aria-label={groupLabel} className="flex shrink-0 max-md:max-w-full max-md:overflow-x-auto gap-0.5 rounded-[8px] bg-surface-3 bg-track-glass p-0.5">
       {options.map((opt) => {
         const on = value === opt.key
         return (
@@ -141,7 +142,7 @@ export function Segmented<T extends string>({ value, onChange, groupLabel, optio
             aria-checked={on}
             onClick={() => onChange(opt.key)}
             className={`flex h-[27px] items-center gap-[5px] whitespace-nowrap rounded-[6px] px-2.5 text-[12px] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
-              on ? 'bg-surface font-semibold text-ink shadow-hair' : 'font-medium text-ink-2 hover:text-ink'
+              on ? 'bg-surface bg-control-glass font-semibold text-ink shadow-hair' : 'font-medium text-ink-2 hover:text-ink'
             }`}
           >
             {opt.pipClass && <span aria-hidden="true" className={`size-[5px] shrink-0 rounded-full ${opt.pipClass}`} />}
@@ -184,7 +185,7 @@ export function Toggle({ checked, onChange, label }: ToggleProps) {
       <span
         aria-hidden="true"
         className={`relative h-[19px] w-[34px] shrink-0 rounded-full transition-colors ${
-          checked ? 'bg-brand' : 'bg-hairline-2'
+          checked ? 'bg-brand switch-brand-track' : 'bg-hairline-2'
         }`}
       >
         <span
@@ -200,13 +201,8 @@ export function Toggle({ checked, onChange, label }: ToggleProps) {
 /** 「更新于 X 前」（设计稿 .refresh-note）；dataUpdatedAt 为 0（尚未取到数据）时不渲染 */
 export function UpdatedAgo({ dataUpdatedAt }: { dataUpdatedAt: number }) {
   const { t } = useTranslation()
-  // 纯时间推移的展示，靠 30s 心跳重渲染，避免文案冻结在首次渲染时刻
-  const [, tick] = useState(0)
-
-  useEffect(() => {
-    const timer = setInterval(() => tick((n) => n + 1), 30_000)
-    return () => clearInterval(timer)
-  }, [])
+  // 纯时间推移的展示，复用全局 30s 共享心跳重渲染，避免文案冻结在首次渲染时刻
+  const nowMs = useNowTick()
 
   // 无数据时也占位渲染：工具栏是 flex-wrap，手机端该 span 会独占一行，
   // 条件渲染会让数据到达后凭空多出一行（430/600/640/940/980px 实测 +24.5px），整页下移。
@@ -218,7 +214,7 @@ export function UpdatedAgo({ dataUpdatedAt }: { dataUpdatedAt: number }) {
       className={`ml-auto shrink-0 text-[11px] text-ink-3 ${ready ? '' : 'invisible'}`}
       aria-hidden={ready ? undefined : true}
     >
-      {ready ? t('credentials.updatedAgo', { time: formatAgo(dataUpdatedAt, t) }) : placeholder}
+      {ready ? t('credentials.updatedAgo', { time: formatAgo(dataUpdatedAt, t, nowMs) }) : placeholder}
     </span>
   )
 }

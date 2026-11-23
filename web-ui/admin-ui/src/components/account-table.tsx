@@ -2,11 +2,11 @@
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowDown, ArrowUp, ChevronsUpDown, SearchX } from 'lucide-react'
-import { DataCheckbox, TH_BASE } from '@/components/table-kit'
+import { DataCheckbox, PANEL, TH_BASE, TableScroll } from '@/components/table-kit'
 import type { AccountSortKey, SortDirection } from '@/lib/account-state'
 
 /** 列宽（设计稿 colgroup）：账号列为 undefined = auto，吃掉剩余宽度 */
-const COLUMN_WIDTHS: (number | undefined)[] = [34, 46, undefined, 92, 104, 172, 112, 60, 96, 150]
+const COLUMN_WIDTHS: (number | undefined)[] = [32, 42, undefined, 82, 92, 158, 98, 44, 78, 198]
 /** 空状态行需要横跨全部列 */
 export const ACCOUNT_TABLE_COLUMNS = COLUMN_WIDTHS.length
 
@@ -61,10 +61,10 @@ export function AccountTable({
   const { t } = useTranslation()
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[11px] border border-transparent bg-surface shadow-panel">
+    <section className={`flex min-h-0 flex-1 flex-col ${PANEL}`}>
       {/* .tscroll：sticky 表头依赖这里的滚动容器。整页撑满的 flex 外壳不在本轮范围，
           先用视口比例给出滚动上限（每页 50 行时必然触发内滚） */}
-      <div className="max-h-[70vh] min-h-0 flex-1 overflow-y-auto">
+      <TableScroll className="max-h-[70vh] min-h-0 flex-1 overflow-y-auto">
         <table className="w-full border-separate border-spacing-0">
           <colgroup>
             {COLUMN_WIDTHS.map((width, index) => (
@@ -130,7 +130,7 @@ export function AccountTable({
                       <button
                         type="button"
                         onClick={onClearFilters}
-                        className="rounded-[6px] border border-transparent bg-surface px-2.5 py-1 text-[11.5px] font-medium text-ink-2 shadow-hair transition-colors hover:bg-surface-2 hover:text-ink"
+                        className="rounded-[6px] border border-transparent bg-surface bg-control-glass px-2.5 py-1 text-[11.5px] font-medium text-ink-2 shadow-hair transition-colors hover:bg-surface-2 hover:text-ink"
                       >
                         {t('credentials.clearFilters')}
                       </button>
@@ -143,7 +143,7 @@ export function AccountTable({
             )}
           </tbody>
         </table>
-      </div>
+      </TableScroll>
       {footer}
     </section>
   )

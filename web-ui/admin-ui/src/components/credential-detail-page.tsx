@@ -2,12 +2,12 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
-import { RotateCw } from 'lucide-react'
+import { Activity, Calendar, Coins, Cpu, DollarSign, Layers, RotateCw, Wallet } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { FootSep, Metric, MetricFoot, MetricValue, MetricsBar } from '@/components/metrics'
 import { ModelAggPanel } from '@/components/model-agg-panel'
 import { PageHead } from '@/components/page-head'
-import { PANEL, PANEL_FOOT, PANEL_TITLE, Pager } from '@/components/table-kit'
+import { PANEL, PANEL_FOOT, PANEL_TITLE, Pager, TableScroll } from '@/components/table-kit'
 import { UsageLogTable, formatCost, recordCredits } from '@/components/usage-log-table'
 import {
   useCredentials,
@@ -121,7 +121,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
 
       {/* 指标条（设计稿 .metrics）：主值统一 ink 色，费用/积分不再单独染色 */}
       <MetricsBar cols={8}>
-        <Metric label={t('common.statTotalRequests')}>
+        <Metric label={t('common.statTotalRequests')} icon={<Activity />}>
           <MetricValue value={totalRequests.toLocaleString(localeTag())} />
           <MetricFoot className="min-w-0">
             <span className="min-w-0 truncate">
@@ -129,7 +129,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
             </span>
           </MetricFoot>
         </Metric>
-        <Metric label={t('dailyStats.metricTotalTokensLabel')}>
+        <Metric label={t('dailyStats.metricTotalTokensLabel')} icon={<Cpu />}>
           <MetricValue value={hasUsageSummary ? tokenText(totalTokens) : '—'} />
           <MetricFoot className="min-w-0">
             <span className="min-w-0 truncate" title={t('dailyStats.totalTokensHint')}>
@@ -137,7 +137,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
             </span>
           </MetricFoot>
         </Metric>
-        <Metric label={t('dailyStats.metricTotalCreditsLabel')}>
+        <Metric label={t('dailyStats.metricTotalCreditsLabel')} icon={<Coins />}>
           <MetricValue
             value={hasUsageSummary ? creditsText(totalCredits) : '—'}
             unit={t('dailyStats.unitCredits')}
@@ -148,7 +148,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
             </span>
           </MetricFoot>
         </Metric>
-        <Metric label={t('dailyStats.metricTotalCostLabel')}>
+        <Metric label={t('dailyStats.metricTotalCostLabel')} icon={<DollarSign />}>
           <MetricValue value={hasUsageSummary ? formatCost(totalCost) : '—'} />
           <MetricFoot className="min-w-0">
             <span className="min-w-0 truncate" title={t('dailyStats.totalCostHint')}>
@@ -156,7 +156,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
             </span>
           </MetricFoot>
         </Metric>
-        <Metric label={t('credentials.pageTokens')}>
+        <Metric label={t('credentials.pageTokens')} icon={<Layers />}>
           <MetricValue value={formatTokenCount(pageInput + pageOutput)} />
           <MetricFoot className="whitespace-nowrap">
             <span>{t('common.inboundPrefix', { value: formatCompactToken(pageInput) })}</span>
@@ -164,7 +164,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
             <span>{t('common.outboundPrefix', { value: formatCompactToken(pageOutput) })}</span>
           </MetricFoot>
         </Metric>
-        <Metric label={t('common.pageCredits')}>
+        <Metric label={t('common.pageCredits')} icon={<Wallet />}>
           <MetricValue value={creditsText(pageCredits)} unit={t('dailyStats.unitCredits')} />
           <MetricFoot className="min-w-0">
             <span className="min-w-0 truncate">
@@ -173,7 +173,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
             </span>
           </MetricFoot>
         </Metric>
-        <Metric label={t('common.pageCost')}>
+        <Metric label={t('common.pageCost')} icon={<DollarSign />}>
           <MetricValue value={formatCost(pageCost)} />
           <MetricFoot className="min-w-0">
             <span className="min-w-0 truncate">
@@ -182,7 +182,7 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
             </span>
           </MetricFoot>
         </Metric>
-        <Metric label={t('credentials.todayCredits')}>
+        <Metric label={t('credentials.todayCredits')} icon={<Calendar />}>
           <MetricValue
             value={creditsText(todaySummary?.totalCredits ?? 0)}
             unit={t('dailyStats.unitCredits')}
@@ -202,9 +202,9 @@ export function CredentialDetailPage({ credentialId, onBack }: CredentialDetailP
       <div className="mt-[15px] flex min-h-0 flex-1 flex-col">
         <h3 className={PANEL_TITLE}>{t('common.requestLog')}</h3>
         <section className={`${PANEL} flex min-h-0 flex-1 flex-col`}>
-          <div className="relative min-h-0 flex-1 overflow-y-auto">
+          <TableScroll className="relative min-h-0 flex-1 overflow-y-auto">
             <UsageLogTable records={records} geoMap={geoMap} isLoading={isLoading} />
-          </div>
+          </TableScroll>
 
           {/* 面板脚（设计稿 .panel-foot）：右区计数 + 页码 + 每页条数；服务端分页 */}
           <div className={PANEL_FOOT}>
