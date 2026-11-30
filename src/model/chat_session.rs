@@ -36,6 +36,9 @@ pub struct ChatSession {
     pub created_at: i64,
     /// 最近一次保存时间（Unix 毫秒）
     pub updated_at: i64,
+    /// 是否置顶（旧数据缺省为 false）
+    #[serde(default)]
+    pub pinned: bool,
     pub messages: Vec<Value>,
 }
 
@@ -47,6 +50,7 @@ pub struct ChatSessionMeta {
     pub title: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub pinned: bool,
     pub message_count: usize,
 }
 
@@ -58,6 +62,8 @@ struct SessionHeader {
     title: String,
     created_at: i64,
     updated_at: i64,
+    #[serde(default)]
+    pinned: bool,
     messages: Vec<IgnoredAny>,
 }
 
@@ -156,6 +162,7 @@ impl ChatSessionStore {
                             title: h.title,
                             created_at: h.created_at,
                             updated_at: h.updated_at,
+                            pinned: h.pinned,
                             message_count: h.messages.len(),
                         },
                     );
@@ -184,12 +191,13 @@ impl ChatSessionStore {
             .map_err(|e| ChatSessionError::Io(e.to_string()))
     }
 
-    /// 按最近更新时间倒序
+    /// 置顶会话排在最前，同组内按最近更新时间倒序
     pub fn list(&self) -> Vec<ChatSessionMeta> {
         let mut items: Vec<_> = self.index.lock().values().cloned().collect();
         items.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
         items
@@ -233,6 +241,7 @@ impl ChatSessionStore {
             title: normalize_title(title),
             created_at: now,
             updated_at: now,
+            pinned: false,
             messages,
         };
         self.write_session(&session)?;
@@ -241,11 +250,12 @@ impl ChatSessionStore {
         Ok(meta)
     }
 
-    /// 整体替换消息；`title` 为 None 时保留原标题
+    /// 整体替换消息；`title` / `pinned` 为 None 时保留原值
     pub fn update(
         &self,
         id: &str,
         title: Option<&str>,
+        pinned: Option<bool>,
         messages: Vec<Value>,
     ) -> Result<ChatSessionMeta, ChatSessionError> {
         if !valid_id(id) {
@@ -261,8 +271,46 @@ impl ChatSessionStore {
                 .unwrap_or_else(|| existing.title.clone()),
             created_at: existing.created_at,
             updated_at: now_ms(),
+            pinned: pinned.unwrap_or(existing.pinned),
             messages,
         };
+        self.write_session(&session)?;
+        let meta = meta_of(&session);
+        index.insert(session.id.clone(), meta.clone());
+        Ok(meta)
+    }
+
+    /// 仅修改会话元数据（标题 / 置顶状态），保留原有消息与更新时间
+    pub fn update_meta(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        pinned: Option<bool>,
+    ) -> Result<ChatSessionMeta, ChatSessionError> {
+        if !valid_id(id) {
+            return Err(ChatSessionError::NotFound);
+        }
+        let mut index = self.index.lock();
+        if !index.contains_key(id) {
+            return Err(ChatSessionError::NotFound);
+        }
+        let bytes = match fs::read(self.path_of(id)) {
+            Ok(bytes) => bytes,
+            // 与 get/delete/clear 对齐：文件已被外部删除按「不存在」处理，并清掉索引里的残留项
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                index.remove(id);
+                return Err(ChatSessionError::NotFound);
+            }
+            Err(e) => return Err(ChatSessionError::Io(e.to_string())),
+        };
+        let mut session: ChatSession =
+            serde_json::from_slice(&bytes).map_err(|e| ChatSessionError::Io(e.to_string()))?;
+        if let Some(t) = title {
+            session.title = normalize_title(t);
+        }
+        if let Some(p) = pinned {
+            session.pinned = p;
+        }
         self.write_session(&session)?;
         let meta = meta_of(&session);
         index.insert(session.id.clone(), meta.clone());
@@ -311,6 +359,7 @@ fn meta_of(s: &ChatSession) -> ChatSessionMeta {
         title: s.title.clone(),
         created_at: s.created_at,
         updated_at: s.updated_at,
+        pinned: s.pinned,
         message_count: s.messages.len(),
     }
 }
@@ -354,14 +403,28 @@ mod tests {
         let got = store.get(&meta.id).unwrap();
         assert_eq!(got.messages.len(), 2);
 
-        let updated = store.update(&meta.id, None, msgs(4)).unwrap();
+        let updated = store.update(&meta.id, None, None, msgs(4)).unwrap();
         assert_eq!(updated.title, "你好", "title 为 None 时应保留原标题");
         assert_eq!(updated.message_count, 4);
         assert_eq!(updated.created_at, meta.created_at);
         assert!(updated.updated_at >= meta.updated_at);
 
-        let renamed = store.update(&meta.id, Some("新标题"), msgs(4)).unwrap();
+        let renamed = store
+            .update(&meta.id, Some("新标题"), None, msgs(4))
+            .unwrap();
         assert_eq!(renamed.title, "新标题");
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let title_only = store
+            .update_meta(&meta.id, Some("  仅改标题  "), None)
+            .unwrap();
+        assert_eq!(title_only.title, "仅改标题");
+        assert_eq!(title_only.message_count, 4);
+        assert_eq!(
+            title_only.updated_at, renamed.updated_at,
+            "仅重命名不应刷新 updated_at"
+        );
+        assert_eq!(store.get(&meta.id).unwrap().title, "仅改标题");
 
         store.delete(&meta.id).unwrap();
         assert!(matches!(
@@ -438,7 +501,14 @@ mod tests {
             );
             assert!(
                 matches!(
-                    store.update(id, None, vec![]),
+                    store.update(id, None, None, vec![]),
+                    Err(ChatSessionError::NotFound)
+                ),
+                "{id}"
+            );
+            assert!(
+                matches!(
+                    store.update_meta(id, Some("x"), Some(true)),
                     Err(ChatSessionError::NotFound)
                 ),
                 "{id}"
@@ -477,10 +547,22 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let b = store.create("b", vec![]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        store.update(&a.id, None, msgs(1)).unwrap();
+        store.update(&a.id, None, None, msgs(1)).unwrap();
 
         let ids: Vec<_> = store.list().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![a.id.clone(), b.id.clone()]);
+
+        // 置顶 b 后，即使 a 的 updated_at 更新，b 也应排在最前面；且后续对 b 更新消息应保留置顶状态
+        let pinned_b = store.update_meta(&b.id, None, Some(true)).unwrap();
+        assert!(pinned_b.pinned);
+        let ids: Vec<_> = store.list().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![b.id.clone(), a.id.clone()]);
+
+        let updated_b = store.update(&b.id, None, None, msgs(2)).unwrap();
+        assert!(updated_b.pinned, "更新消息应保留置顶状态");
+
+        let unpinned_b = store.update_meta(&b.id, None, Some(false)).unwrap();
+        assert!(!unpinned_b.pinned);
 
         assert_eq!(store.clear().unwrap(), 2);
         assert!(store.list().is_empty());

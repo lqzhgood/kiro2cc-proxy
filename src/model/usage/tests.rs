@@ -354,6 +354,41 @@ mod tests {
         tracker.records.write().push(record);
     }
 
+    /// 注入一条指定 API Key / 账号的日汇总记录（key 维度区间聚合测试用）
+    fn inject_key_record_at(
+        tracker: &UsageTracker,
+        api_key_id: u32,
+        credential_id: Option<u64>,
+        created_at: chrono::DateTime<chrono::Utc>,
+        estimated_cost: f64,
+        credits_used: Option<f64>,
+    ) {
+        let record = crate::model::usage::UsageRecord {
+            api_key_id,
+            credential_id,
+            model: "claude-opus-4.6".to_string(),
+            input_tokens: 100,
+            output_tokens: 10,
+            estimated_cost,
+            credits_used,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: 0,
+            cache_creation_1h_input_tokens: 0,
+            created_at,
+            client_ip: None,
+            effort: None,
+            first_token_ms: None,
+            duration_ms: None,
+            thinking_token_count: None,
+            is_stream: None,
+            user_agent: None,
+            outcome: None,
+            error_message: None,
+        };
+        tracker.daily.write().add(&record);
+    }
+
     /// 解析 RFC3339 UTC 时间戳（比手拼 NaiveDateTime+TimeZone 可读）
     fn utc_at(s: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(s)
@@ -1372,6 +1407,126 @@ mod tests {
         cleanup_usage_path(&path);
     }
 
+    /// key range：零记录返回零值汇总（from/to 仍为合法区间，不报错）
+    #[tokio::test]
+    async fn test_range_summary_for_key_zero_when_no_records() {
+        let path = temp_usage_path("range_summary_key_empty");
+        let tracker = UsageTracker::load(&path).unwrap();
+
+        let s = tracker.get_range_summary_for_key(42, 7);
+
+        assert_eq!(s.api_key_id, 42);
+        assert_eq!(s.total_requests, 0);
+        assert_eq!(s.total_input_tokens, 0);
+        assert_eq!(s.total_output_tokens, 0);
+        assert_eq!(s.total_cache_read_tokens, 0);
+        assert_eq!(s.total_cost, 0.0);
+        assert_eq!(s.total_credits, 0.0);
+        assert_eq!(s.total_credits_saved, 0.0);
+        let cst = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let today = chrono::Utc::now().with_timezone(&cst).date_naive();
+        assert_eq!(s.to_date, today.to_string());
+        assert_eq!(s.from_date, (today - chrono::Duration::days(6)).to_string());
+        // JSON 契约：camelCase 键名供外部调用方解析
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["apiKeyId"], 42);
+        assert_eq!(json["fromDate"], s.from_date.as_str());
+        assert_eq!(json["toDate"], today.to_string().as_str());
+        assert_eq!(json["totalRequests"], 0);
+        assert_eq!(json["totalInputTokens"], 0);
+        assert_eq!(json["totalOutputTokens"], 0);
+        assert_eq!(json["totalCost"], 0.0);
+        assert_eq!(json["totalCredits"], 0.0);
+        assert_eq!(json["totalCreditsSaved"], 0.0);
+        assert_eq!(json["totalCacheReadTokens"], 0);
+        cleanup_usage_path(&path);
+    }
+
+    /// key range：窗口归属 + Key 隔离 + credits 口径（credits_used 优先，缺失按 k_ref 回退）
+    #[tokio::test]
+    async fn test_range_summary_for_key_window_and_isolation() {
+        let path = temp_usage_path("range_summary_key_window");
+        let tracker = UsageTracker::load(&path).unwrap();
+
+        let cst = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let today = chrono::Utc::now().with_timezone(&cst).date_naive();
+        let to_utc = |d: chrono::NaiveDate| {
+            d.and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(cst)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let today_noon_utc = to_utc(today);
+        let in_window_utc = to_utc(today - chrono::Duration::days(6));
+        let out_window_utc = to_utc(today - chrono::Duration::days(7));
+
+        // key 3：今日（真实 credits）+ 窗口内（无 credits，按 k_ref 回退）+ 窗口外
+        inject_key_record_at(&tracker, 3, Some(5), today_noon_utc, 1.0, Some(2.0));
+        inject_key_record_at(&tracker, 3, Some(5), in_window_utc, 3.0, None);
+        inject_key_record_at(&tracker, 3, Some(5), out_window_utc, 9.0, None);
+        // 其他 Key（区间内）：不应计入 key 3
+        inject_key_record_at(&tracker, 4, Some(5), today_noon_utc, 9.0, Some(9.0));
+
+        let k = get_k_ref("claude-opus-4.6");
+        let s7 = tracker.get_range_summary_for_key(3, 7);
+        assert_eq!(s7.total_requests, 2);
+        assert_eq!(s7.total_cost, 4.0);
+        assert_eq!(s7.total_input_tokens, 200);
+        assert_eq!(s7.total_output_tokens, 20);
+        assert!((s7.total_credits - (2.0 + 3.0 * k)).abs() < 1e-9);
+        assert!((s7.total_credits_saved - (1.0 * k - 2.0)).abs() < 1e-9);
+        assert_eq!(
+            s7.from_date,
+            (today - chrono::Duration::days(6)).to_string()
+        );
+
+        // days=1 退化为「仅今日」
+        let s1 = tracker.get_range_summary_for_key(3, 1);
+        assert_eq!(s1.total_requests, 1);
+        assert_eq!(s1.from_date, today.to_string());
+
+        // days=30 覆盖窗口外的那条
+        let s30 = tracker.get_range_summary_for_key(3, 30);
+        assert_eq!(s30.total_requests, 3);
+
+        // Key 隔离
+        let s4 = tracker.get_range_summary_for_key(4, 7);
+        assert_eq!(s4.total_requests, 1);
+        assert_eq!(s4.total_credits, 9.0);
+
+        cleanup_usage_path(&path);
+    }
+
+    /// key range：days 越界兜底（0 → 1，极大值 → 366），不 panic
+    #[tokio::test]
+    async fn test_range_summary_for_key_days_clamped() {
+        let path = temp_usage_path("range_summary_key_days");
+        let tracker = UsageTracker::load(&path).unwrap();
+        let cst = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let today = chrono::Utc::now().with_timezone(&cst).date_naive();
+        let noon_utc = today
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(cst)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        inject_key_record_at(&tracker, 9, Some(1), noon_utc, 0.1, None);
+
+        let s0 = tracker.get_range_summary_for_key(9, 0);
+        assert_eq!(s0.total_requests, 1);
+        assert_eq!(s0.from_date, today.to_string());
+
+        let s_max = tracker.get_range_summary_for_key(9, u32::MAX);
+        assert_eq!(s_max.total_requests, 1);
+        assert_eq!(
+            s_max.from_date,
+            (today - chrono::Duration::days(365)).to_string()
+        );
+
+        cleanup_usage_path(&path);
+    }
+
     #[test]
     fn test_pricing_infer_cache_read_haiku_5_5_standard_and_long_context() {
         let model = "claude-haiku-5-5";
@@ -1834,5 +1989,170 @@ mod tests {
         let json = serde_json::to_value(&parsed).unwrap();
         assert!(json.get("outcome").is_none());
         assert!(json.get("errorMessage").is_none());
+    }
+
+    #[test]
+    fn test_usage_filter_matching_semantics() {
+        use crate::model::usage::UsageFilter;
+        use crate::model::usage::aggregate::DailyKey;
+
+        let rec =
+            |api_key_id: u32, credential_id: Option<u64>| -> crate::model::usage::UsageRecord {
+                serde_json::from_value(serde_json::json!({
+                    "apiKeyId": api_key_id,
+                    "credentialId": credential_id,
+                    "model": "claude-opus-4.6",
+                    "inputTokens": 100,
+                    "outputTokens": 10,
+                    "estimatedCost": 0.0,
+                    "cacheCreation5mInputTokens": 0,
+                    "cacheCreation1hInputTokens": 0,
+                    "createdAt": "2026-10-02T00:00:00Z"
+                }))
+                .unwrap()
+            };
+        let key = |api_key_id: u32, credential_id: Option<u64>| DailyKey {
+            api_key_id,
+            date: "2026-10-02".to_string(),
+            credential_id,
+            model: "claude-opus-4.6".to_string(),
+        };
+
+        // 两个维度同时过滤：必须都命中；无账号记录被账号维度排除
+        let both = UsageFilter {
+            api_key_id: Some(1),
+            credential_id: Some(7),
+        };
+        assert!(both.matches_record(&rec(1, Some(7))));
+        assert!(!both.matches_record(&rec(1, None)));
+        assert!(!both.matches_record(&rec(1, Some(8))));
+        assert!(!both.matches_record(&rec(2, Some(7))));
+        assert!(both.matches_daily_key(&key(1, Some(7))));
+        assert!(!both.matches_daily_key(&key(1, None)));
+
+        // 仅 API Key：账号维度为 None 时放行，含无账号记录
+        let key_only = UsageFilter {
+            api_key_id: Some(1),
+            credential_id: None,
+        };
+        assert!(key_only.matches_record(&rec(1, None)));
+        assert!(key_only.matches_record(&rec(1, Some(7))));
+        assert!(!key_only.matches_record(&rec(2, Some(7))));
+        assert!(key_only.matches_daily_key(&key(1, None)));
+
+        // 仅账号：无账号记录被排除
+        let acct_only = UsageFilter {
+            api_key_id: None,
+            credential_id: Some(7),
+        };
+        assert!(acct_only.matches_record(&rec(9, Some(7))));
+        assert!(!acct_only.matches_record(&rec(9, None)));
+        assert!(!acct_only.matches_daily_key(&key(9, None)));
+
+        // 全 None：全部放行
+        let none = UsageFilter::default();
+        assert!(none.matches_record(&rec(9, None)));
+        assert!(none.matches_daily_key(&key(9, None)));
+    }
+
+    /// 注入指定账号 / 模型 / 时间戳的记录，同步写入日汇总（input 100 / output 10）
+    fn inject_model_record_at(
+        tracker: &UsageTracker,
+        credential_id: u64,
+        model: &str,
+        created_at: chrono::DateTime<chrono::Utc>,
+        credits_used: f64,
+    ) {
+        let record = crate::model::usage::UsageRecord {
+            api_key_id: 1,
+            credential_id: Some(credential_id),
+            model: model.to_string(),
+            input_tokens: 100,
+            output_tokens: 10,
+            estimated_cost: 0.5,
+            credits_used: Some(credits_used),
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: 0,
+            cache_creation_1h_input_tokens: 0,
+            created_at,
+            client_ip: None,
+            effort: None,
+            first_token_ms: None,
+            duration_ms: None,
+            thinking_token_count: None,
+            is_stream: None,
+            user_agent: None,
+            outcome: None,
+            error_message: None,
+        };
+        tracker.daily.write().add(&record);
+        tracker.records.write().push(record);
+    }
+
+    #[tokio::test]
+    async fn test_model_summaries_group_range_and_filter() {
+        use crate::model::usage::UsageFilter;
+        let path = temp_usage_path("model_summaries");
+        let tracker = UsageTracker::load(&path).unwrap();
+        inject_model_record_at(
+            &tracker,
+            1,
+            "claude-opus-4.6",
+            utc_at("2026-10-01T04:00:00Z"),
+            2.0,
+        );
+        inject_model_record_at(
+            &tracker,
+            1,
+            "claude-opus-4.6",
+            utc_at("2026-10-02T04:00:00Z"),
+            3.0,
+        );
+        inject_model_record_at(
+            &tracker,
+            2,
+            "claude-sonnet-4.5",
+            utc_at("2026-10-02T05:00:00Z"),
+            1.0,
+        );
+
+        // 不限日期：跨日累加，credits 降序（opus 5.0 在 sonnet 1.0 之前）
+        let all = tracker.get_model_summaries_filtered(None, UsageFilter::default());
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].model, "claude-opus-4.6");
+        assert_eq!(all[0].requests, 2);
+        assert_eq!(all[0].input_tokens, 200);
+        assert_eq!(all[0].output_tokens, 20);
+        assert!((all[0].credits - 5.0).abs() < 1e-9);
+        assert_eq!(all[1].model, "claude-sonnet-4.5");
+
+        // 闭区间仅含 10-02
+        let day2 = tracker.get_model_summaries_filtered(
+            Some(("2026-10-02", "2026-10-02")),
+            UsageFilter::default(),
+        );
+        assert_eq!(day2.len(), 2);
+        assert_eq!(day2[0].requests, 1);
+        assert!((day2[0].credits - 3.0).abs() < 1e-9);
+
+        // 区间外为空
+        let none = tracker.get_model_summaries_filtered(
+            Some(("2026-10-03", "2026-10-05")),
+            UsageFilter::default(),
+        );
+        assert!(none.is_empty());
+
+        // 账号过滤
+        let acct2 = tracker.get_model_summaries_filtered(
+            None,
+            UsageFilter {
+                api_key_id: None,
+                credential_id: Some(2),
+            },
+        );
+        assert_eq!(acct2.len(), 1);
+        assert_eq!(acct2[0].model, "claude-sonnet-4.5");
+        cleanup_usage_path(&path);
     }
 }

@@ -5,7 +5,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use serde::Serialize;
 
@@ -16,6 +16,8 @@ use super::{
         UpdateApiKeyRequest,
     },
 };
+use crate::common::download::csv_attachment;
+use crate::model::usage::{ExportAudience, ExportScope, UsageFilter};
 
 /// GET /api/admin/server-info
 /// 获取服务器信息
@@ -148,6 +150,29 @@ pub async fn get_key_usage(
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
     Json(tracker.get_summary(id)).into_response()
+}
+
+/// GET /api/admin/api-keys/:id/usage/range?days=30
+/// 按 CST 自然日聚合单个 API Key 最近 N 天（含今日）的用量
+///
+/// `days` 缺省 30，取值夹取到 1..=366；非数字返回 400。
+pub async fn get_key_usage_range(
+    State(state): State<AdminState>,
+    Path(id): Path<u32>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(tracker) = &state.usage_tracker else {
+        let error = AdminErrorResponse::internal_error("用量追踪未启用");
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let days = match params.get("days").map(|s| s.trim()) {
+        None | Some("") => 30,
+        Some(v) => match v.parse::<u64>() {
+            Ok(d) => d.min(u64::from(u32::MAX)) as u32,
+            Err(_) => return bad_request("days 须为非负整数"),
+        },
+    };
+    Json(tracker.get_range_summary_for_key(id, days)).into_response()
 }
 
 /// DELETE /api/admin/api-keys/:id/usage
@@ -318,18 +343,25 @@ pub async fn get_rpm(State(state): State<AdminState>) -> impl IntoResponse {
     .into_response()
 }
 
-/// GET /api/admin/usage/daily
-/// 获取所有日期的用量汇总（按日期降序）
-pub async fn get_daily_usage(State(state): State<AdminState>) -> impl IntoResponse {
+/// GET /api/admin/usage/daily?api_key_id=1&credential_id=2
+/// 获取所有日期的用量汇总（按日期降序，可选按 API Key / 账号过滤）
+pub async fn get_daily_usage(
+    State(state): State<AdminState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
     let Some(tracker) = &state.usage_tracker else {
         let error = AdminErrorResponse::internal_error("用量追踪未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
-    Json(tracker.get_daily_summaries()).into_response()
+    let filter = match parse_usage_filter(&params) {
+        Ok(f) => f,
+        Err(message) => return bad_request(message),
+    };
+    Json(tracker.get_daily_summaries_filtered(filter)).into_response()
 }
 
-/// GET /api/admin/usage/daily/{date}/records?page=1&page_size=50
-/// 分页获取指定日期的原始请求记录（最多 2000 条）
+/// GET /api/admin/usage/daily/{date}/records?page=1&page_size=50&api_key_id=1&credential_id=2
+/// 分页获取指定日期的原始请求记录（最多 2000 条，可选按 API Key / 账号过滤）
 pub async fn get_daily_usage_records(
     State(state): State<AdminState>,
     Path(date): Path<String>,
@@ -338,6 +370,10 @@ pub async fn get_daily_usage_records(
     let Some(tracker) = &state.usage_tracker else {
         let error = AdminErrorResponse::internal_error("用量追踪未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let filter = match parse_usage_filter(&params) {
+        Ok(f) => f,
+        Err(message) => return bad_request(message),
     };
     let page = params
         .get("page")
@@ -348,11 +384,12 @@ pub async fn get_daily_usage_records(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50);
     let labels = state.service.credential_labels();
-    Json(tracker.get_records_paged_by_date(&date, page, page_size, &labels)).into_response()
+    Json(tracker.get_records_paged_by_date_filtered(&date, page, page_size, &labels, filter))
+        .into_response()
 }
 
-/// GET /api/admin/usage/records?from=YYYY-MM-DD&to=YYYY-MM-DD&page=1&page_size=50
-/// 分页获取 CST 闭区间 [from, to] 的原始请求记录（降序保留最新 10000 条）
+/// GET /api/admin/usage/records?from=YYYY-MM-DD&to=YYYY-MM-DD&page=1&page_size=50&api_key_id=1&credential_id=2
+/// 分页获取 CST 闭区间 [from, to] 的原始请求记录（降序保留最新 10000 条，可选按 API Key / 账号过滤）
 pub async fn get_usage_records(
     State(state): State<AdminState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -361,13 +398,89 @@ pub async fn get_usage_records(
         let error = AdminErrorResponse::internal_error("用量追踪未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
+    let (from, to) = match parse_cst_date_range(&params) {
+        Ok(range) => range,
+        Err(message) => return bad_request(message),
+    };
+    let filter = match parse_usage_filter(&params) {
+        Ok(f) => f,
+        Err(message) => return bad_request(message),
+    };
+    let page = params
+        .get("page")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1);
+    let page_size = params
+        .get("page_size")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    let labels = state.service.credential_labels();
+    Json(
+        tracker
+            .get_records_paged_by_date_range_filtered(from, to, page, page_size, &labels, filter),
+    )
+    .into_response()
+}
+
+/// GET /api/admin/usage/by-model?from=YYYY-MM-DD&to=YYYY-MM-DD&api_key_id=1&credential_id=2
+/// 按模型聚合的全量用量（日汇总口径）。from/to 须同时给出或同时省略（省略即不限日期）
+pub async fn get_usage_by_model(
+    State(state): State<AdminState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(tracker) = &state.usage_tracker else {
+        let error = AdminErrorResponse::internal_error("用量追踪未启用");
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let range = if params.contains_key("from") || params.contains_key("to") {
+        match parse_cst_date_range(&params) {
+            Ok(r) => Some(r),
+            Err(message) => return bad_request(message),
+        }
+    } else {
+        None
+    };
+    let filter = match parse_usage_filter(&params) {
+        Ok(f) => f,
+        Err(message) => return bad_request(message),
+    };
+    Json(tracker.get_model_summaries_filtered(range, filter)).into_response()
+}
+
+/// 400 响应（invalid_request）
+fn bad_request(message: &str) -> Response {
+    let error = AdminErrorResponse::invalid_request(message);
+    (StatusCode::BAD_REQUEST, Json(error)).into_response()
+}
+
+/// 解析可选的 `api_key_id` 与 `credential_id` 过滤参数（空串视为未传，非法数值返回 400 错误文案）
+fn parse_usage_filter(
+    params: &std::collections::HashMap<String, String>,
+) -> Result<UsageFilter, &'static str> {
+    let api_key_id = match params.get("api_key_id").map(|s| s.trim()) {
+        None | Some("") => None,
+        Some(v) => Some(v.parse::<u32>().map_err(|_| "api_key_id 须为非负整数")?),
+    };
+    let credential_id = match params.get("credential_id").map(|s| s.trim()) {
+        None | Some("") => None,
+        Some(v) => Some(v.parse::<u64>().map_err(|_| "credential_id 须为非负整数")?),
+    };
+    Ok(UsageFilter {
+        api_key_id,
+        credential_id,
+    })
+}
+
+/// 解析并校验 `from` / `to` 查询参数：严格 YYYY-MM-DD（零填充、合法日期）且 from <= to。
+/// 失败时返回对应的错误文案（调用方转 400）。
+fn parse_cst_date_range(
+    params: &std::collections::HashMap<String, String>,
+) -> Result<(&str, &str), &'static str> {
     let Some(from) = params.get("from") else {
-        let error = AdminErrorResponse::invalid_request("缺少 from 参数");
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        return Err("缺少 from 参数");
     };
     let Some(to) = params.get("to") else {
-        let error = AdminErrorResponse::invalid_request("缺少 to 参数");
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        return Err("缺少 to 参数");
     };
     // 格式校验：严格 YYYY-MM-DD（零填充、合法日期；2026-13-01、2026-1-1 均拒绝。
     // parse_from_str 的 %Y-%m-%d 接受非零填充，故先验长度/分隔符再 parse）；
@@ -379,24 +492,84 @@ pub async fn get_usage_records(
             && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
     };
     if !is_valid_date(from) || !is_valid_date(to) {
-        let error = AdminErrorResponse::invalid_request("from/to 须为 YYYY-MM-DD 格式");
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        return Err("from/to 须为 YYYY-MM-DD 格式");
     }
     if from > to {
-        let error = AdminErrorResponse::invalid_request("from 不能晚于 to");
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        return Err("from 不能晚于 to");
     }
-    let page = params
-        .get("page")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1);
-    let page_size = params
-        .get("page_size")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50);
-    let labels = state.service.credential_labels();
-    Json(tracker.get_records_paged_by_date_range(from, to, page, page_size, &labels))
-        .into_response()
+    Ok((from.as_str(), to.as_str()))
+}
+
+/// 导出文件名里的时间戳
+fn export_timestamp() -> String {
+    chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+/// GET /api/admin/usage/records/download?from=YYYY-MM-DD&to=YYYY-MM-DD&api_key_id=1&credential_id=2
+/// 下载 CST 闭区间 [from, to] 内请求记录（CSV，不分页、不截断，可选按 API Key / 账号过滤）
+pub async fn download_usage_records(
+    State(state): State<AdminState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(tracker) = &state.usage_tracker else {
+        let error = AdminErrorResponse::internal_error("用量追踪未启用");
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let (from, to) = match parse_cst_date_range(&params) {
+        Ok(range) => range,
+        Err(message) => return bad_request(message),
+    };
+    let filter = match parse_usage_filter(&params) {
+        Ok(f) => f,
+        Err(message) => return bad_request(message),
+    };
+    let emails = state.service.credential_emails();
+    let csv = tracker.export_records_csv(
+        ExportScope::DateRange { from, to, filter },
+        ExportAudience::Admin,
+        &emails,
+    );
+    csv_attachment(
+        &format!("usage-logs-{from}_{to}-{}.csv", export_timestamp()),
+        csv,
+    )
+}
+
+/// GET /api/admin/credentials/:id/usage/records/download
+/// 下载单个账号全部留存的请求记录（CSV）
+pub async fn download_credential_usage_records(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+) -> Response {
+    let Some(tracker) = &state.usage_tracker else {
+        let error = AdminErrorResponse::internal_error("用量追踪未启用");
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let emails = state.service.credential_emails();
+    let csv =
+        tracker.export_records_csv(ExportScope::Credential(id), ExportAudience::Admin, &emails);
+    csv_attachment(
+        &format!("usage-logs-credential-{id}-{}.csv", export_timestamp()),
+        csv,
+    )
+}
+
+/// GET /api/admin/api-keys/:id/usage/records/download
+/// 下载单个 API Key 全部留存的请求记录（CSV）
+pub async fn download_key_usage_records(
+    State(state): State<AdminState>,
+    Path(id): Path<u32>,
+) -> Response {
+    let Some(tracker) = &state.usage_tracker else {
+        let error = AdminErrorResponse::internal_error("用量追踪未启用");
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let emails = state.service.credential_emails();
+    let csv = tracker.export_records_csv(ExportScope::ApiKey(id), ExportAudience::Admin, &emails);
+    csv_attachment(
+        &format!("usage-logs-key-{id}-{}.csv", export_timestamp()),
+        csv,
+    )
 }
 
 /// GET /api/admin/credentials/:id/failure-logs?page=1&page_size=50
@@ -690,5 +863,325 @@ mod tests {
             call_usage_records(empty_admin_state(), "from=2026-10-01&to=2026-10-07").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["type"], "internal_error");
+    }
+
+    async fn call_usage_by_model(
+        state: AdminState,
+        query: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let params: std::collections::HashMap<String, String> = query
+            .split('&')
+            .filter(|kv| !kv.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').expect("查询串须为 k=v 形式");
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        let response = get_usage_by_model(State(state), axum::extract::Query(params))
+            .await
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("读取响应体失败");
+        (
+            status,
+            serde_json::from_slice(&body).expect("解析响应体失败"),
+        )
+    }
+
+    /// usage_by_model：单边日期 / 非法格式 / from > to / 非法过滤参数均 400
+    #[tokio::test]
+    async fn test_usage_by_model_invalid_params_rejected() {
+        let (state, _tracker, _guard) = admin_state_with_usage_tracker();
+        for (query, why) in [
+            ("to=2026-10-07", "缺 from"),
+            ("from=2026-10-01", "缺 to"),
+            ("from=2026-13-01&to=2026-10-07", "非法日期"),
+            ("from=2026-10-08&to=2026-10-07", "from > to"),
+            ("api_key_id=abc", "非法 api_key_id"),
+        ] {
+            let (status, body) = call_usage_by_model(state.clone(), query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "应拒绝：{why}");
+            assert_eq!(body["error"]["type"], "invalid_request", "{why}");
+        }
+    }
+
+    /// usage_by_model：不传 from/to 返回全量；传区间时区间外为空
+    #[tokio::test]
+    async fn test_usage_by_model_without_range_returns_all() {
+        use crate::model::usage::RecordOptions;
+        let (state, tracker, _guard) = admin_state_with_usage_tracker();
+        tracker.record(
+            1,
+            "claude-opus-4.6".to_string(),
+            100,
+            10,
+            RecordOptions {
+                credits_used: Some(2.0),
+                ..Default::default()
+            },
+        );
+        let (status, body) = call_usage_by_model(state.clone(), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body[0]["model"], "claude-opus-4.6");
+        assert_eq!(body[0]["requests"], 1);
+        let (status, body) = call_usage_by_model(state, "from=2000-01-01&to=2000-01-02").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().unwrap().len(), 0);
+    }
+
+    /// usage_by_model：用量追踪未启用时 503
+    #[tokio::test]
+    async fn test_usage_by_model_tracker_disabled_503() {
+        let (status, body) = call_usage_by_model(empty_admin_state(), "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["type"], "internal_error");
+    }
+
+    // ============ usage records CSV 下载端点测试 ============
+
+    async fn call_download(
+        state: AdminState,
+        query: &str,
+    ) -> (axum::http::HeaderMap, StatusCode, String) {
+        let params: std::collections::HashMap<String, String> = query
+            .split('&')
+            .filter(|kv| !kv.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').expect("查询串须为 k=v 形式");
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        let response = download_usage_records(State(state), axum::extract::Query(params)).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("读取响应体失败");
+        (headers, status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// 下载：参数校验与分页接口同口径（共用解析函数）
+    #[tokio::test]
+    async fn test_download_usage_records_invalid_params_rejected() {
+        let (state, _tracker, _guard) = admin_state_with_usage_tracker();
+        for query in [
+            "to=2026-10-07",
+            "from=2026-10-01",
+            "from=2026-1-1&to=2026-10-07",
+            "from=2026-10-08&to=2026-10-07",
+        ] {
+            let (_, status, _) = call_download(state.clone(), query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "应拒绝：{query}");
+        }
+    }
+
+    /// 下载：返回 CSV 附件，只含所选 CST 区间内的记录，且不受分页参数影响
+    #[tokio::test]
+    async fn test_download_usage_records_returns_csv_for_range() {
+        let (state, tracker, _guard) = admin_state_with_usage_tracker();
+        inject_usage_record(&tracker, utc_at("2026-10-01T18:00:00Z"), Some(7), None); // CST 10-02
+        inject_usage_record(&tracker, utc_at("2026-10-03T18:00:00Z"), None, None); // CST 10-04
+        inject_usage_record(&tracker, utc_at("2026-10-05T02:00:00Z"), None, None); // CST 10-05（区间外）
+
+        let (headers, status, body) =
+            call_download(state, "from=2026-10-02&to=2026-10-04&page=1&page_size=1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "text/csv; charset=utf-8");
+        let disposition = headers["content-disposition"].to_str().unwrap();
+        assert!(
+            disposition.starts_with("attachment; filename=\"usage-logs-2026-10-02_2026-10-04-"),
+            "文件名应含所选区间：{disposition}"
+        );
+        assert!(disposition.ends_with(".csv\""));
+        // 表头 + 区间内 2 条（忽略 page_size=1）
+        assert_eq!(body.trim_end().split("\r\n").count(), 3);
+        assert!(body.contains("2026-10-04 02:00:00"));
+        assert!(body.contains("2026-10-02 02:00:00"));
+        assert!(!body.contains("2026-10-05"));
+    }
+
+    /// 下载：用量追踪未启用时 503
+    #[tokio::test]
+    async fn test_download_usage_records_tracker_disabled_503() {
+        let (_, status, _) =
+            call_download(empty_admin_state(), "from=2026-10-01&to=2026-10-07").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// 账号 / Key 下载只含各自的记录，文件名带 ID
+    #[tokio::test]
+    async fn test_download_credential_and_key_scopes() {
+        let (state, tracker, _guard) = admin_state_with_usage_tracker();
+        inject_usage_record(&tracker, utc_at("2026-10-01T00:00:00Z"), Some(7), None);
+        inject_usage_record(&tracker, utc_at("2026-10-02T00:00:00Z"), Some(8), None);
+
+        let response = download_credential_usage_records(State(state.clone()), Path(7)).await;
+        let disposition = response.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            disposition.contains("usage-logs-credential-7-"),
+            "{disposition}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(
+            body.trim_end().split("\r\n").count(),
+            2,
+            "表头 + 账号 7 的 1 条"
+        );
+        assert!(body.contains("2026-10-01 08:00:00"));
+
+        // inject_usage_record 固定 api_key_id=1
+        let response = download_key_usage_records(State(state.clone()), Path(1)).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(body.to_vec())
+                .unwrap()
+                .trim_end()
+                .split("\r\n")
+                .count(),
+            3
+        );
+
+        let response = download_key_usage_records(State(state), Path(99)).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(body.to_vec())
+                .unwrap()
+                .trim_end()
+                .split("\r\n")
+                .count(),
+            1,
+            "无记录的 Key 只有表头"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_usage_endpoints_filter_by_api_key_and_credential() {
+        let (state, tracker, _guard) = admin_state_with_usage_tracker();
+        let insert = |api_key_id: u32, credential_id: Option<u64>, at: &str, cost: f64| {
+            let rec = crate::model::usage::UsageRecord {
+                api_key_id,
+                credential_id,
+                model: "claude-opus-4.6".to_string(),
+                input_tokens: 100,
+                output_tokens: 20,
+                estimated_cost: cost,
+                credits_used: Some(cost * 2.0),
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: 0,
+                cache_creation_1h_input_tokens: 0,
+                created_at: utc_at(at),
+                client_ip: None,
+                effort: None,
+                first_token_ms: None,
+                duration_ms: None,
+                thinking_token_count: None,
+                is_stream: Some(true),
+                user_agent: None,
+                outcome: None,
+                error_message: None,
+            };
+            tracker.daily.write().add(&rec);
+            tracker.records.write().push(rec);
+        };
+        insert(1, Some(7), "2026-10-02T02:00:00Z", 1.0);
+        insert(1, Some(8), "2026-10-02T03:00:00Z", 2.0);
+        insert(2, Some(7), "2026-10-02T04:00:00Z", 4.0);
+
+        // 1. /usage/records 按 api_key_id / credential_id 单独及组合过滤
+        let (status, body) =
+            call_usage_records(state.clone(), "from=2026-10-02&to=2026-10-02&api_key_id=1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2);
+
+        let (status, body) = call_usage_records(
+            state.clone(),
+            "from=2026-10-02&to=2026-10-02&credential_id=7",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2);
+
+        let (status, body) = call_usage_records(
+            state.clone(),
+            "from=2026-10-02&to=2026-10-02&api_key_id=1&credential_id=7",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 1);
+
+        // 非法过滤参数应返回 400
+        let (status, _) = call_usage_records(
+            state.clone(),
+            "from=2026-10-02&to=2026-10-02&api_key_id=abc",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call_usage_records(
+            state.clone(),
+            "from=2026-10-02&to=2026-10-02&credential_id=-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // 2. /usage/daily 按 api_key_id + credential_id 过滤汇总
+        let daily_params = std::collections::HashMap::from([
+            ("api_key_id".to_string(), "1".to_string()),
+            ("credential_id".to_string(), "8".to_string()),
+        ]);
+        let daily_resp = get_daily_usage(State(state.clone()), axum::extract::Query(daily_params))
+            .await
+            .into_response();
+        assert_eq!(daily_resp.status(), StatusCode::OK);
+        let daily_bytes = axum::body::to_bytes(daily_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let daily_json: serde_json::Value = serde_json::from_slice(&daily_bytes).unwrap();
+        let days = daily_json.as_array().unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0]["totalRequests"], 1);
+        assert!((days[0]["totalCost"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+
+        // 3. /usage/daily/{date}/records 按 credential_id 过滤
+        let day_rec_params =
+            std::collections::HashMap::from([("credential_id".to_string(), "8".to_string())]);
+        let day_rec_resp = get_daily_usage_records(
+            State(state.clone()),
+            Path("2026-10-02".to_string()),
+            axum::extract::Query(day_rec_params),
+        )
+        .await
+        .into_response();
+        assert_eq!(day_rec_resp.status(), StatusCode::OK);
+        let day_rec_bytes = axum::body::to_bytes(day_rec_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let day_rec_json: serde_json::Value = serde_json::from_slice(&day_rec_bytes).unwrap();
+        assert_eq!(day_rec_json["total"], 1);
+
+        // 4. /usage/records/download 按 api_key_id + credential_id 过滤导出
+        let (_, status, csv) = call_download(
+            state,
+            "from=2026-10-02&to=2026-10-02&api_key_id=2&credential_id=7",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            csv.trim_end().split("\r\n").count(),
+            2,
+            "表头 + 匹配的 1 条"
+        );
     }
 }

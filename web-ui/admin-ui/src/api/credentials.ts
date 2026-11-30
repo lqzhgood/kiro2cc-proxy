@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 import axios from 'axios'
 import { storage } from '@/lib/storage'
+import { downloadFile } from '@/lib/download'
 import type {
   CredentialsStatusResponse,
   BalanceResponse,
@@ -16,6 +17,8 @@ import type {
   UsageSummary,
   RpmSnapshot,
   UsageRecordsResponse,
+  UsageLogFilter,
+  ModelUsage,
   DailySummary,
   CredentialDaySummary,
   CredentialRangeSummary,
@@ -314,6 +317,30 @@ export async function getCredentialUsageRecords(
   return data
 }
 
+// ============ 使用日志 CSV 下载 ============
+
+// 下载 CST 闭区间 [from, to] 内请求记录（from/to 为 YYYY-MM-DD，可选按 API Key / 账号过滤）
+export function downloadUsageRecordsCsv(
+  from: string,
+  to: string,
+  filter?: UsageLogFilter,
+): Promise<void> {
+  const params: Record<string, string> = { from, to }
+  if (filter?.apiKeyId != null) params.api_key_id = String(filter.apiKeyId)
+  if (filter?.credentialId != null) params.credential_id = String(filter.credentialId)
+  return downloadFile('/api/admin/usage/records/download', params, `usage-logs-${from}_${to}.csv`)
+}
+
+// 下载单个账号全部留存的请求记录
+export function downloadCredentialUsageRecordsCsv(id: number): Promise<void> {
+  return downloadFile(`/api/admin/credentials/${id}/usage/records/download`, undefined, `usage-logs-credential-${id}.csv`)
+}
+
+// 下载单个 API Key 全部留存的请求记录
+export function downloadKeyUsageRecordsCsv(id: number): Promise<void> {
+  return downloadFile(`/api/admin/api-keys/${id}/usage/records/download`, undefined, `usage-logs-key-${id}.csv`)
+}
+
 // 获取单账号全部留存记录的用量汇总（不限日期）
 export async function getCredentialUsageSummary(
   id: number
@@ -404,6 +431,22 @@ export async function updateChatSession(
   return data
 }
 
+export async function renameChatSession(
+  id: string,
+  title: string
+): Promise<ChatSessionMeta> {
+  const { data } = await api.put<ChatSessionMeta>(`/chat/sessions/${id}`, { title })
+  return data
+}
+
+export async function setChatSessionPinned(
+  id: string,
+  pinned: boolean
+): Promise<ChatSessionMeta> {
+  const { data } = await api.put<ChatSessionMeta>(`/chat/sessions/${id}`, { pinned })
+  return data
+}
+
 export async function deleteChatSession(id: string): Promise<SuccessResponse> {
   const { data } = await api.delete<SuccessResponse>(`/chat/sessions/${id}`)
   return data
@@ -423,33 +466,63 @@ export async function getChangelog(): Promise<ReleaseNotesResponse> {
 
 // ============ 每日用量统计 ============
 
-export async function getDailyUsage(): Promise<DailySummary[]> {
-  const { data } = await api.get<DailySummary[]>('/usage/daily')
+export async function getDailyUsage(filter?: UsageLogFilter): Promise<DailySummary[]> {
+  const params: Record<string, number> = {}
+  if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
+  if (filter?.credentialId != null) params.credential_id = filter.credentialId
+  const { data } = await api.get<DailySummary[]>('/usage/daily', {
+    params: Object.keys(params).length > 0 ? params : undefined,
+  })
   return data
 }
 
 export async function getDailyUsageRecords(
   date: string,
   page: number,
-  pageSize: number
+  pageSize: number,
+  filter?: UsageLogFilter,
 ): Promise<UsageRecordsResponse> {
+  const params: Record<string, number> = { page, page_size: pageSize }
+  if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
+  if (filter?.credentialId != null) params.credential_id = filter.credentialId
   const { data } = await api.get<UsageRecordsResponse>(
     `/usage/daily/${date}/records`,
-    { params: { page, page_size: pageSize } }
+    { params }
   )
   return data
 }
 
-// 获取 CST 闭区间 [from, to] 的原始请求记录（降序保留最新 10000 条后分页）
+// 获取 CST 闭区间 [from, to] 的原始请求记录（降序保留最新 10000 条后分页，可选按 API Key / 账号过滤）
 export async function getUsageRecordsByRange(
   from: string,
   to: string,
   page: number,
-  pageSize: number
+  pageSize: number,
+  filter?: UsageLogFilter,
 ): Promise<UsageRecordsResponse> {
+  const params: Record<string, string | number> = { from, to, page, page_size: pageSize }
+  if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
+  if (filter?.credentialId != null) params.credential_id = filter.credentialId
   const { data } = await api.get<UsageRecordsResponse>('/usage/records', {
-    params: { from, to, page, page_size: pageSize },
+    params,
   })
+  return data
+}
+
+// 按模型聚合的全量用量（日汇总口径，仅含已完成请求）；不传 from/to 即不限日期
+export async function getUsageByModel(
+  from?: string,
+  to?: string,
+  filter?: UsageLogFilter,
+): Promise<ModelUsage[]> {
+  const params: Record<string, string | number> = {}
+  if (from && to) {
+    params.from = from
+    params.to = to
+  }
+  if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
+  if (filter?.credentialId != null) params.credential_id = filter.credentialId
+  const { data } = await api.get<ModelUsage[]>('/usage/by-model', { params })
   return data
 }
 

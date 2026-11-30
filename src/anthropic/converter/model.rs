@@ -15,17 +15,39 @@ pub(crate) fn is_haiku_55(model_lower: &str) -> bool {
     model_lower.replace(['.', ' '], "-").contains("haiku-5-5")
 }
 
-/// 判断模型名是否属于 fable 5.1。
+/// 判断模型名是否带有指定的版本号（`key` 为归一化后的形式，如 `fable-5-1`、`gpt-6-2`）。
 ///
-/// 把 `.` / 空格 / `_` 归一为 `-` 后匹配 `fable-5-1`，覆盖 `fable-5.1` / `fable-5-1` /
-/// `fable 5.1` 等写法；`fable-5-1` 之后紧跟数字（如 `fable-5-10`）不算，
-/// 避免把其他版本号误判为 5.1。
-pub(crate) fn is_fable_51(model_lower: &str) -> bool {
-    const KEY: &str = "fable-5-1";
+/// 把 `.` / 空格 / `_` 归一为 `-` 后匹配；`key` 之后紧跟数字（如 `fable-5-10`）不算，
+/// 避免把其他版本号误判。
+fn has_model_version(model_lower: &str, key: &str) -> bool {
     let normalized = model_lower.replace(['.', ' ', '_'], "-");
     normalized
-        .find(KEY)
-        .is_some_and(|i| !normalized[i + KEY.len()..].starts_with(|c: char| c.is_ascii_digit()))
+        .find(key)
+        .is_some_and(|i| !normalized[i + key.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// 判断模型名是否属于 fable 5.1，覆盖 `fable-5.1` / `fable-5-1` / `fable 5.1` 等写法。
+pub(crate) fn is_fable_51(model_lower: &str) -> bool {
+    has_model_version(model_lower, "fable-5-1")
+}
+
+/// 判断模型名是否属于 fable 5.2，覆盖 `fable-5.2` / `fable-5-2` / `fable 5.2` 等写法。
+pub(crate) fn is_fable_52(model_lower: &str) -> bool {
+    has_model_version(model_lower, "fable-5-2")
+}
+
+/// 判断模型名是否属于 GPT 6.2 Astra，覆盖 `gpt-6.2-astra` / `gpt-6-2` / `GPT 6.2 Astra` 等写法。
+///
+/// 含 `astra` 即命中；否则按版本号匹配 `gpt-6-2`（`gpt-6.20` 之类不会误判为 6.2）。
+pub(crate) fn is_gpt_62_astra(model_lower: &str) -> bool {
+    model_lower.contains("astra") || has_model_version(model_lower, "gpt-6-2")
+}
+
+/// 判断模型名是否属于 GPT 6 Luna，覆盖 `gpt-6-luna` / `GPT 6 Luna` 等写法。
+///
+/// 需同时含 `luna` 与 `gpt-6` 版本号；`gpt-5.6-luna` 归一后为 `gpt-5-6-luna`，不含 `gpt-6`，不会误判。
+pub(crate) fn is_gpt_6_luna(model_lower: &str) -> bool {
+    model_lower.contains("luna") && has_model_version(model_lower, "gpt-6")
 }
 
 /// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID
@@ -34,6 +56,7 @@ pub(crate) fn is_fable_51(model_lower: &str) -> bool {
 /// - sonnet 5.5/5-5 → claude-sonnet-5.5
 /// - sonnet 4.6/4-6 → claude-sonnet-4.6
 /// - 其他 sonnet → claude-sonnet-4.5
+/// - fable 5.2/5-2 → claude-fable-5.2
 /// - fable 5.1/5-1 → claude-fable-5.1
 /// - 其他 fable → claude-fable-5
 /// - opus 5.5/5-5 → claude-opus-5.5
@@ -42,6 +65,8 @@ pub(crate) fn is_fable_51(model_lower: &str) -> bool {
 /// - 其他 opus → claude-opus-4.6
 /// - haiku 5.5/5-5 → claude-haiku-5.5
 /// - 其他 haiku → claude-haiku-4.5
+/// - gpt 6.2 / astra → gpt-6.2-astra
+/// - gpt 6 luna → gpt-6-luna
 pub fn map_model(model: &str) -> Option<String> {
     let model_lower = model.to_lowercase();
 
@@ -62,7 +87,11 @@ pub fn map_model(model: &str) -> Option<String> {
             Some("claude-sonnet-4.5".to_string())
         }
     } else if model_lower.contains("fable") {
-        if is_fable_51(&model_lower) {
+        if is_fable_52(&model_lower) {
+            // claude-fable-5.2：Kiro 目前仅以 Preview 形式对 Enterprise 组织开放（仅 US 区域），
+            // 且需管理员在 approved list 中启用；是否可用由上游账号权限决定
+            Some("claude-fable-5.2".to_string())
+        } else if is_fable_51(&model_lower) {
             // claude-fable-5.1：Kiro 仅对特定账号 / 区域（Enterprise，us-east-1）开放，
             // 是否可用由上游账号权限决定；代理只负责把名字映射到正确的上游 ID
             Some("claude-fable-5.1".to_string())
@@ -117,7 +146,13 @@ pub fn map_model(model: &str) -> Option<String> {
         // -thinking 后缀与空格别名同样归一到该 ID
         Some("grok-4.7".to_string())
     } else if model_lower.contains("gpt") {
-        if model_lower.contains("terra") {
+        if is_gpt_62_astra(&model_lower) {
+            // 可用性由上游账号权限决定，本层只做名称归一
+            Some("gpt-6.2-astra".to_string())
+        } else if is_gpt_6_luna(&model_lower) {
+            // 须在 5.6 Luna 分支之前判定，否则会被 contains("luna") 吞并
+            Some("gpt-6-luna".to_string())
+        } else if model_lower.contains("terra") {
             Some("gpt-5.6-terra".to_string())
         } else if model_lower.contains("luna") {
             Some("gpt-5.6-luna".to_string())

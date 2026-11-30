@@ -10,7 +10,7 @@
 
 ![Admin 管理面板](docs/assets/admin-panel.png)
 
-> **✅ 支持模型**：Claude Sonnet 5.5 · Claude Sonnet 5 · Claude Sonnet 4.5 · Claude Sonnet 4.6 · Claude Opus 5.5 · Claude Opus 5 · Claude Opus 4.5 · Claude Opus 4.6 · Claude Opus 4.7 · Claude Opus 4.8 · Claude Haiku 5.5 · Claude Haiku 4.5 · Claude Fable 5.1 · DeepSeek 3.2 · GLM-5 · MiniMax M2.1 · MiniMax M2.5 · Qwen3-Coder-Next · Kimi K3 · Grok 4.7 · GPT-5.6 Sol · GPT-5.6 Terra · GPT-5.6 Luna
+> **✅ 支持模型**：Claude Sonnet 5.5 · Claude Sonnet 5 · Claude Sonnet 4.5 · Claude Sonnet 4.6 · Claude Opus 5.5 · Claude Opus 5 · Claude Opus 4.5 · Claude Opus 4.6 · Claude Opus 4.7 · Claude Opus 4.8 · Claude Haiku 5.5 · Claude Haiku 4.5 · Claude Fable 5.2 · Claude Fable 5.1 · DeepSeek 3.2 · GLM-5 · MiniMax M2.1 · MiniMax M2.5 · Qwen3-Coder-Next · Kimi K3 · Grok 4.7 · GPT-5.6 Sol · GPT-5.6 Terra · GPT-5.6 Luna · GPT 6.2 Astra · GPT 6 Luna
 
 ### 📖 快速导航
 
@@ -689,6 +689,7 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | `loadBalancingMode` | 否 | `priority` | `priority`（按优先级）或 `balanced`（轮询） |
 | `maxRpmPerCredential` | 否 | `0` | 单个账号每分钟最大请求数；`0` 表示不限。设置页保存后立即热生效并写入 `config.json` |
 | `forwardSuggestionMode` | 否 | `false` | Suggestion Mode 输入建议请求放行开关。`false`（默认）时服务端拦截 Claude Code 每轮对话后自动发起的全量上下文预测请求并返回空响应，不产生 Token 消耗；`true` 时正常转发上游，以展示输入建议，但每轮会额外产生一次全量上下文计费请求。可用环境变量 `FORWARD_SUGGESTION_MODE` 覆盖 |
+| `ideIdentity` | 否 | `false` | 实验性。请求头对齐 Kiro IDE 1.4.121：`api/kiroruntime` UA 与 KAS 后缀、`x-amzn-kiro-client-attribution`、`x-amzn-kiro-attempt`、Builder ID / IdC 账号的 `TokenType: SSO_OIDC`，并让同一请求的重试共用 `amz-sdk-invocation-id`、尝试序号按账��计数（不超过 `max=3`）；MCP（WebSearch）请求头不受影响。仅用于排查账号被按客户端身份限流的 429；修改后需重启生效 |
 | `clientTokenPassthrough` | 否 | `true` | 客户端 token 直通：`true`（默认）时返回给客户端的 `usage` 字段 1:1 上报真实值；`false` 时按 `0.6657` 系数缩放展示。适用于按返回用量统计上下文占用的第三方客户端。注意：`true` 时 Claude Code 的 auto-compact 在真实上下文约 164K 时触发（`false` 时约 246K），需维持既有触发时机的用户请显式设为 `false`。可用环境变量 `CLIENT_TOKEN_PASSTHROUGH` 覆盖 |
 | `promptCacheAccounting` | 否 | `false` | 按 Anthropic `cache_control` 断点规则模拟缓存记账：`true` 时 `cache_read` / `cache_creation`（含 5m/1h 拆分）按请求中的断点、20 block 回看窗口与 TTL 计算，取代"除最后一条消息外全部计为缓存读、写入恒为 0"的前缀估算；不带 `cache_control` 的请求全部计为普通输入（OpenAI 兼容端点按自动前缀缓存计算）。缓存按 API Key 隔离（类似官方的 workspace 级隔离），模型按映射后的 Kiro 模型 ID 区分；缓存表落盘到配置目录 `prompt_cache.json`，重启后恢复。**这是本地模拟：只让下游账单的拆分口径贴近官方，不反映 Kiro 侧真实缓存命中与真实成本（真实成本以 credits 为准）。**适用于下游按 usage 计费的网关。可用环境变量 `PROMPT_CACHE_ACCOUNTING` 覆盖 |
 | `promptCacheMinTokens` | 否 | `0` | 断点记账最小可缓存长度的全局覆盖（token）。`0`（默认）按模型取 Anthropic 官方值：Opus 5.5 / Opus 5 / Sonnet 5.5 / Haiku 5.5 等为 512，Opus 4.7 为 2048，Opus 4.6 / Opus 4.5 / Haiku 4.5 为 4096，其余为 1024；`> 0` 时对所有模型统一使用该值。可用环境变量 `PROMPT_CACHE_MIN_TOKENS` 覆盖 |
@@ -901,7 +902,7 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-模型名可填 `gpt-5.6-terra` / `gpt-5.6-luna` / `gpt-5.6-sol`，也可直接填 `claude-*` 系模型名（原样透传给上游）。Codex CLI 自带的 `gpt-5-codex` / `gpt-5.1-codex` 会自动映射到 `gpt-5.6-terra`，`gpt-5.1-codex-max` 映射到 `gpt-5.6-luna`。
+模型名可填 `gpt-6.2-astra` / `gpt-6-luna` / `gpt-5.6-terra` / `gpt-5.6-luna` / `gpt-5.6-sol`，也可直接填 `claude-*` 系模型名（原样透传给上游）。Codex CLI 自带的 `gpt-5-codex` / `gpt-5.1-codex` 会自动映射到 `gpt-5.6-terra`，`gpt-5.1-codex-max` 映射到 `gpt-5.6-luna`。
 
 ### 已知限制
 
@@ -970,6 +971,7 @@ Authorization: Bearer your-api-key
 | `*opus*`（含 4.7/4-7） | `claude-opus-4.7` |
 | `*opus*`（含 4.8/4-8） | `claude-opus-4.8` |
 | `*opus*`（其他） | `claude-opus-4.6` |
+| `*fable*`（含 5.2/5-2） | `claude-fable-5.2` |
 | `*fable*`（含 5.1/5-1） | `claude-fable-5.1` |
 | `*fable*`（其他） | `claude-fable-5` |
 | `*haiku*`（含 5.5/5-5） | `claude-haiku-5.5` |
@@ -981,6 +983,8 @@ Authorization: Bearer your-api-key
 | `*qwen*` | `qwen3-coder-next` |
 | `*kimi*` | `kimi-k3` |
 | `*grok*` | `grok-4.7` |
+| `*gpt*`（含 astra，或含 6.2/6-2） | `gpt-6.2-astra` |
+| `*gpt*`（含 luna 且含 6 版本号，如 `gpt-6-luna`） | `gpt-6-luna` |
 | `*gpt*`（含 terra） | `gpt-5.6-terra` |
 | `*gpt*`（含 luna） | `gpt-5.6-luna` |
 | `*gpt*`（含 sol，或含 5.6/5-6 但无具体变体名，默认落到旗舰档） | `gpt-5.6-sol` |

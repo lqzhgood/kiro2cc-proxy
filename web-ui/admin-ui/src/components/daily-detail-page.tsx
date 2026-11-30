@@ -1,18 +1,22 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@/lib/toast'
 import { RotateCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { UsageMetricsBar } from '@/components/daily-shared'
+import { DownloadCsvButton } from '@/components/download-csv-button'
+import { UsageFilterSelects, UsageMetricsBar } from '@/components/daily-shared'
 import { ModelAggPanel } from '@/components/model-agg-panel'
 import { PageHead } from '@/components/page-head'
 import { PANEL, PANEL_FOOT, PANEL_TITLE, Pager, TableScroll } from '@/components/table-kit'
 import { UsageLogTable } from '@/components/usage-log-table'
 import { useDailyUsage, useDailyUsageRecords } from '@/hooks/use-credentials'
 import { useIpGeo } from '@/hooks/use-ip-geo'
+import { downloadUsageRecordsCsv } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
 import { localeTag } from '@/lib/locale'
+import type { UsageLogFilter } from '@/types/api'
 
 interface DailyDetailPageProps {
   date: string
@@ -34,9 +38,28 @@ function formatDateLabel(date: string): string {
 export function DailyDetailPage({ date, onBack }: DailyDetailPageProps) {
   const { t } = useTranslation()
   const [page, setPage] = useState(1)
-  const { data: recordsData, isLoading, refetch } = useDailyUsageRecords(date, page, PAGE_SIZE)
-  const dailyUsage = useDailyUsage()
+  const [apiKeyId, setApiKeyId] = useState<number | null>(null)
+  const [credentialId, setCredentialId] = useState<number | null>(null)
+  const filter: UsageLogFilter = { apiKeyId, credentialId }
+  const { data: recordsData, isLoading, refetch } = useDailyUsageRecords(
+    date,
+    page,
+    PAGE_SIZE,
+    filter,
+  )
+  const dailyUsage = useDailyUsage(filter)
+  const queryClient = useQueryClient()
   const [refreshing, setRefreshing] = useState(false)
+
+  const handleApiKeyChange = (id: number | null) => {
+    setApiKeyId(id)
+    setPage(1)
+  }
+
+  const handleCredentialChange = (id: number | null) => {
+    setCredentialId(id)
+    setPage(1)
+  }
 
   const records = recordsData?.records ?? []
   const totalRecords = recordsData?.total ?? 0
@@ -51,7 +74,11 @@ export function DailyDetailPage({ date, onBack }: DailyDetailPageProps) {
   const handleRefresh = async () => {
     setRefreshing(true)
     try {
-      const results = await Promise.all([refetch(), dailyUsage.refetch()])
+      const [, ...results] = await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['usageByModel'] }),
+        refetch(),
+        dailyUsage.refetch(),
+      ])
       const failed = results.find((result) => result.isError)
       if (failed) {
         toast.error(extractErrorMessage(failed.error))
@@ -73,10 +100,19 @@ export function DailyDetailPage({ date, onBack }: DailyDetailPageProps) {
         note={t('dailyStats.detailNote', { size: PAGE_SIZE })}
         onBack={onBack}
         actions={
-          <Button variant="outline" onClick={handleRefresh} disabled={isLoading || refreshing}>
-            <RotateCw className={isLoading || refreshing ? 'animate-spin' : ''} aria-hidden="true" />
-            {t('common.refresh')}
-          </Button>
+          <>
+            <UsageFilterSelects
+              apiKeyId={apiKeyId}
+              onApiKeyChange={handleApiKeyChange}
+              credentialId={credentialId}
+              onCredentialChange={handleCredentialChange}
+            />
+            <DownloadCsvButton onDownload={() => downloadUsageRecordsCsv(date, date, filter)} />
+            <Button variant="outline" onClick={handleRefresh} disabled={isLoading || refreshing}>
+              <RotateCw className={isLoading || refreshing ? 'animate-spin' : ''} aria-hidden="true" />
+              {t('common.refresh')}
+            </Button>
+          </>
         }
       />
 
@@ -86,14 +122,13 @@ export function DailyDetailPage({ date, onBack }: DailyDetailPageProps) {
         to={date}
         isDailyLoading={dailyUsage.isLoading}
         isDailyError={dailyUsage.isError}
-        records={records}
         totalRecords={totalRecords}
         page={page}
         totalPages={totalPages}
       />
 
-      {/* 按模型分组（当前页）：与详情页同款可折叠面板 */}
-      <ModelAggPanel records={records} />
+      {/* 按模型分组（全量）：与详情页同款可折叠面板 */}
+      <ModelAggPanel from={date} to={date} filter={filter} />
 
       {/* 请求日志（.panel + .tscroll + .panel-foot），与 API Key 详情页共用同一张表 */}
       <div className="mt-[15px] flex min-h-0 flex-1 flex-col">

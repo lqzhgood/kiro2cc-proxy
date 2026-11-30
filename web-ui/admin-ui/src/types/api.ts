@@ -257,6 +257,7 @@ export interface ChatSessionMeta {
   title: string
   createdAt: number
   updatedAt: number
+  pinned?: boolean
   messageCount: number
 }
 
@@ -330,6 +331,12 @@ export interface UsageRecordsResponse {
   page: number
   pageSize: number
   totalPages: number
+}
+
+// 使用日志过滤条件（按 API Key 与/或 账号过滤）
+export interface UsageLogFilter {
+  apiKeyId?: number | null
+  credentialId?: number | null
 }
 
 // 每日用量汇总

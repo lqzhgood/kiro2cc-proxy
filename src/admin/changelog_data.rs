@@ -69,6 +69,98 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.3".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![Bilingual::new(
+                    "新增实验性配置 ideIdentity（默认关闭，重启生效）：开启后请求头对齐 Kiro IDE 1.4.121，用于排查 Student 等账号被按客户端身份限流的 429",
+                    "Added the experimental ideIdentity setting (off by default, restart required): when enabled, request headers match Kiro IDE 1.4.121, to help diagnose 429 errors on accounts such as Student plans that are rate limited by client identity",
+                )]),
+                fix_group(vec![Bilingual::new(
+                    "修复重试次数把已禁用账号算进账号池的问题：只启用 1 个账号时不再按 9 次重试",
+                    "Fixed retry budgeting counting disabled accounts in the pool: with a single enabled account, requests no longer retry up to 9 times",
+                )]),
+            ],
+        },
+        ReleaseNote {
+            version: "3.6.2".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "使用日志与日期明细支持按 API Key 和账号过滤；账号管理页新增单 API Key 区间用量聚合接口",
+                        "Added filtering by API Key and account across usage logs and daily details, plus a range usage summary endpoint for a single API Key",
+                    ),
+                    Bilingual::new(
+                        "对话页新增会话标题编辑、会话置顶、长消息折叠与透明日期标签",
+                        "The chat page now supports editing session titles, pinning sessions, collapsing long messages, and transparent date labels",
+                    ),
+                    Bilingual::new(
+                        "对话页新增 KaTeX 渲染 LaTeX 公式",
+                        "The chat page now renders LaTeX formulas with KaTeX",
+                    ),
+                ]),
+                improve_group(vec![
+                    Bilingual::new(
+                        "使用日志按模型分组改为全量统计，移除本页统计；总 Credits 卡片脚注改为平均每次消费",
+                        "Model grouping in usage logs now aggregates all data instead of the current page, and the Total Credits card footnote shows the average per request",
+                    ),
+                    Bilingual::new(
+                        "前端构建仅输出 warn 级别日志并去掉产物文件清单",
+                        "Frontend builds now only print warn-level logs and no longer list output files",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复 thinking 请求反推缓存读取为 0 时未回落前缀估算的问题",
+                        "Fixed thinking requests not falling back to prefix estimation when the reverse-derived cache read was zero",
+                    ),
+                    Bilingual::new(
+                        "修复按模型分组面板缺少失败态、切换后不保留，以及刷新等待期间面板未重拉的问题",
+                        "Fixed the model grouping panel missing its failure state, losing the selection after switching, and not refetching while a refresh was pending",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
+            version: "3.6.1".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "支持 Claude Fable 5.2（#72）；Kiro 目前仅以 Preview 形式对 Enterprise 组织开放，能否使用取决于账号权限",
+                        "Added Claude Fable 5.2 support (#72); Kiro currently offers it only as a Preview to Enterprise organizations, so availability depends on account access",
+                    ),
+                    Bilingual::new(
+                        "支持 GPT 6.2 Astra（gpt-6.2-astra）模型映射与透传",
+                        "Added GPT 6.2 Astra (gpt-6.2-astra) model mapping and passthrough",
+                    ),
+                    Bilingual::new(
+                        "使用日志页新增下载 CSV 功能",
+                        "Added CSV download to the usage log page",
+                    ),
+                    Bilingual::new(
+                        "自定义时间范围改用统一风格的自定义日期选择器",
+                        "The custom time range now uses a new date picker that matches the rest of the UI",
+                    ),
+                ]),
+                improve_group(vec![Bilingual::new(
+                    "账号管理页积分数值保留两位小数并裁掉末尾 0，列表面板撑满视口、滚动收敛在列表区域内；API Key 列表默认按序号升序排列",
+                    "The account page shows credits with up to two decimals (trailing zeros trimmed), the list panel fills the viewport with scrolling kept inside the list, and the API Key list is sorted by index ascending by default",
+                )]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复对话页点击历史会话后高亮与标题不立即切换，以及会话加载或恢复期间删除、404、回滚可能清空或覆盖已显示会话的问题",
+                        "Fixed the chat page not switching highlight and title right after selecting a history session, and sessions being cleared or overwritten when a load or restore hit a deletion, a 404, or a rollback",
+                    ),
+                    Bilingual::new(
+                        "修复新增模型未触发记录迁移、导致部分升级场景下 NEW 徽章不显示的问题",
+                        "Fixed new models not triggering a record migration, which could hide the NEW badge in some upgrade scenarios",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.6.0".to_string(),
             is_latest: false,
             groups: vec![

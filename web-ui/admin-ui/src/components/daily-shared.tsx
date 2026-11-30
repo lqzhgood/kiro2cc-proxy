@@ -1,8 +1,18 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
-import { useState, type ReactNode } from 'react'
+import { useId, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Activity, Coins, Cpu, DollarSign, Layers, Wallet } from 'lucide-react'
+import {
+  Activity,
+  ChevronDown,
+  Coins,
+  Cpu,
+  DollarSign,
+  KeyRound,
+  Server,
+  type LucideIcon,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { DatePicker } from '@/components/ui/date-picker'
 import {
   Dialog,
   DialogContent,
@@ -10,10 +20,19 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { FootSep, Metric, MetricFoot, MetricValue, MetricsBar } from '@/components/metrics'
-import { formatCost, recordCredits } from '@/components/usage-log-table'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { Metric, MetricFoot, MetricValue, MetricsBar } from '@/components/metrics'
+import { formatCost } from '@/components/usage-log-table'
+import { useApiKeys, useCredentials } from '@/hooks/use-credentials'
+import { accountLabel } from '@/lib/account-state'
 import { formatCompactToken, formatTokenCount, localeTag } from '@/lib/locale'
-import type { DailySummary, UsageRecord } from '@/types/api'
+import type { DailySummary } from '@/types/api'
 
 /** 固定档区间天数（每日统计汇总页与使用日志页共用档位） */
 export const RANGE_DAYS: Record<'7' | '14' | '30', number> = { '7': 7, '14': 14, '30': 30 }
@@ -24,10 +43,156 @@ export interface CustomRange {
   to: string
 }
 
+interface FilterOption {
+  id: number
+  label: string
+  serial: string
+}
+
+/** 单个过滤下拉：触发按钮显示当前选中项，菜单为「全部」+ 选项单选组 */
+function FilterDropdown({
+  icon: Icon,
+  ariaLabel,
+  allLabel,
+  value,
+  selectedLabel,
+  options,
+  onChange,
+}: {
+  icon: LucideIcon
+  ariaLabel: string
+  allLabel: string
+  value: number | null
+  selectedLabel: string
+  options: FilterOption[]
+  onChange: (id: number | null) => void
+}) {
+  const active = value !== null
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="outline"
+          className="max-w-[168px] gap-1.5 px-2.5 text-[12px]"
+          aria-label={`${ariaLabel}: ${selectedLabel}`}
+          title={selectedLabel}
+        >
+          <Icon
+            className={`!size-[13.5px] shrink-0 ${active ? '!text-brand' : ''}`}
+            aria-hidden="true"
+          />
+          <span className={`truncate ${active ? 'font-semibold text-ink' : ''}`}>
+            {selectedLabel}
+          </span>
+          <ChevronDown className="!size-3 shrink-0 text-ink-3" aria-hidden="true" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="start"
+        className="max-h-[min(360px,60vh)] min-w-[188px] max-w-[260px] overflow-y-auto"
+      >
+        <DropdownMenuRadioGroup
+          value={active ? String(value) : 'all'}
+          onValueChange={(v) => onChange(v === 'all' ? null : Number(v))}
+        >
+          <DropdownMenuRadioItem value="all">
+            <span className="truncate">{allLabel}</span>
+          </DropdownMenuRadioItem>
+          {options.map((o) => (
+            <DropdownMenuRadioItem key={o.id} value={String(o.id)}>
+              <span className="min-w-0 flex-1 truncate">{o.label}</span>
+              <span className="ml-2 shrink-0 font-mono text-[10.5px] tabular-nums text-ink-3">
+                {o.serial}
+              </span>
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+/**
+ * 使用日志页与单日详情页共用的顶部过滤下拉组：按 API Key 与/或 账号过滤。
+ * 两个维度可单独选择或同时组合过滤，默认「全部 API Key」与「全部账号」。
+ */
+export function UsageFilterSelects({
+  apiKeyId,
+  onApiKeyChange,
+  credentialId,
+  onCredentialChange,
+}: {
+  apiKeyId: number | null
+  onApiKeyChange: (id: number | null) => void
+  credentialId: number | null
+  onCredentialChange: (id: number | null) => void
+}) {
+  const { t } = useTranslation()
+  const { data: apiKeys } = useApiKeys()
+  const { data: credentialsData } = useCredentials()
+
+  const sortedKeys = useMemo(
+    () => [...(apiKeys ?? [])].sort((a, b) => a.id - b.id),
+    [apiKeys],
+  )
+  const sortedCredentials = useMemo(
+    () => [...(credentialsData?.credentials ?? [])].sort((a, b) => a.id - b.id),
+    [credentialsData?.credentials],
+  )
+
+  const selectedKey = apiKeyId !== null ? sortedKeys.find((k) => k.id === apiKeyId) : undefined
+  const selectedKeyLabel =
+    apiKeyId === null
+      ? t('dailyStats.filterAllApiKeys')
+      : selectedKey?.name || `#${String(apiKeyId).padStart(3, '0')}`
+
+  const selectedCredential =
+    credentialId !== null ? sortedCredentials.find((c) => c.id === credentialId) : undefined
+  const selectedAccountLabel =
+    credentialId === null
+      ? t('dailyStats.filterAllAccounts')
+      : selectedCredential
+        ? accountLabel(selectedCredential)
+        : `#${credentialId}`
+
+  const keyOptions: FilterOption[] = sortedKeys.map((k) => {
+    const serial = `#${String(k.id).padStart(3, '0')}`
+    return { id: k.id, label: k.name || serial, serial }
+  })
+  const accountOptions: FilterOption[] = sortedCredentials.map((c) => ({
+    id: c.id,
+    label: accountLabel(c),
+    serial: `#${c.id}`,
+  }))
+
+  return (
+    <>
+      <FilterDropdown
+        icon={KeyRound}
+        ariaLabel={t('dailyStats.filterApiKeyLabel')}
+        allLabel={t('dailyStats.filterAllApiKeys')}
+        value={apiKeyId}
+        selectedLabel={selectedKeyLabel}
+        options={keyOptions}
+        onChange={onApiKeyChange}
+      />
+      <FilterDropdown
+        icon={Server}
+        ariaLabel={t('dailyStats.filterAccountLabel')}
+        allLabel={t('dailyStats.filterAllAccounts')}
+        value={credentialId}
+        selectedLabel={selectedAccountLabel}
+        options={accountOptions}
+        onChange={onCredentialChange}
+      />
+    </>
+  )
+}
+
 /** Token 展示：不小于 100 万时改用紧凑缩写，避免窄列溢出 */
 const tokenText = (n: number) => (n >= 1e6 ? formatCompactToken(n) : formatTokenCount(n))
 
-/** Credits 展示：不小于 1 万时用紧凑缩写，避免 7 列窄格内长整数溢出（与账号详情页 creditsText 同口径） */
+/** Credits 展示：不小于 1 万时用紧凑缩写，避免窄格内长整数溢出（与账号详情页 creditsText 同口径） */
 const creditsText = (n: number) => (n >= 1e4 ? formatCompactToken(n) : n.toFixed(4))
 
 /** 紧凑脚注文本：在 flex 脚注行内独立截断并带省略号 */
@@ -40,8 +205,7 @@ function FootText({ children, title }: { children: ReactNode; title?: string }) 
 }
 
 /**
- * 七项单行指标条：前 4 项为 CST 闭区间 [from, to] 的日报总计（全部留存记录，不受分页与截断影响），
- * 后 3 项为当前页明细汇总。
+ * 四项单行指标条：CST 闭区间 [from, to] 的日报总计（全部留存记录，不受分页与截断影响）
  */
 export function UsageMetricsBar({
   daily,
@@ -49,7 +213,6 @@ export function UsageMetricsBar({
   to,
   isDailyLoading,
   isDailyError,
-  records,
   totalRecords,
   page,
   totalPages,
@@ -59,7 +222,6 @@ export function UsageMetricsBar({
   to: string
   isDailyLoading: boolean
   isDailyError: boolean
-  records: UsageRecord[]
   totalRecords: number
   page: number
   totalPages: number
@@ -77,14 +239,7 @@ export function UsageMetricsBar({
       { requests: 0, cost: 0, credits: 0, tokens: 0 },
     )
   const hasDaily = daily !== undefined
-  const pageCost = records.reduce((s, r) => s + r.estimatedCost, 0)
-  const pageCredits = records.reduce((s, r) => s + recordCredits(r), 0)
-  const pageTokens = records.reduce((s, r) => s + r.inputTokens + r.outputTokens, 0)
-  const pageInput = records.reduce((s, r) => s + r.inputTokens, 0)
-  const pageCacheRead = records.reduce((s, r) => s + (r.cacheReadInputTokens ?? 0), 0)
-  const cacheShare = pageInput > 0 ? (pageCacheRead / pageInput) * 100 : 0
-  const avgCost = records.length > 0 ? pageCost / records.length : 0
-  const avgCredits = records.length > 0 ? pageCredits / records.length : 0
+  const avgCredits = totals.requests > 0 ? totals.credits / totals.requests : 0
   const note = isDailyError
     ? t(hasDaily ? 'dailyStats.totalsRefreshFailed' : 'common.loadFailed')
     : isDailyLoading
@@ -95,11 +250,11 @@ export function UsageMetricsBar({
     <div className="shrink-0" aria-busy={isDailyLoading}>
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-3">
         <span role={isDailyError ? 'alert' : undefined}>{note}</span>
-        <span className="inline-flex items-center rounded-full border-[0.5px] border-hairline bg-surface px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-2">
+        <span className="inline-flex items-center rounded-full border-[0.5px] border-hairline bg-transparent px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-2">
           {from === to ? from : `${from} — ${to}`} · UTC+8
         </span>
       </div>
-      <MetricsBar cols={7}>
+      <MetricsBar cols={4}>
         <Metric label={t('common.statTotalRequests')} icon={<Activity />}>
           <MetricValue value={(hasDaily ? totals.requests : totalRecords).toLocaleString(localeTag())} />
           <MetricFoot className="min-w-0">
@@ -118,42 +273,17 @@ export function UsageMetricsBar({
             unit={t('dailyStats.unitCredits')}
           />
           <MetricFoot className="min-w-0">
-            <FootText title={t('dailyStats.totalCreditsHint')}>{t('dailyStats.totalCreditsHint')}</FootText>
+            <FootText>
+              {hasDaily && totals.requests > 0
+                ? t('dailyStats.avgCreditsPerRequest', { value: creditsText(avgCredits) })
+                : '—'}
+            </FootText>
           </MetricFoot>
         </Metric>
         <Metric label={t('dailyStats.metricTotalCostLabel')} icon={<DollarSign />}>
           <MetricValue value={hasDaily ? formatCost(totals.cost) : '—'} />
           <MetricFoot className="min-w-0">
             <FootText title={t('dailyStats.totalCostHint')}>{t('dailyStats.totalCostHint')}</FootText>
-          </MetricFoot>
-        </Metric>
-        <Metric label={t('dailyStats.metricPageTokensLabel')} icon={<Layers />}>
-          <MetricValue value={tokenText(pageTokens)} />
-          <MetricFoot className="min-w-0">
-            <FootText>
-              {t('dailyStats.metricCacheRead')}{' '}
-              <b className="font-semibold text-ok">{formatCompactToken(pageCacheRead)}</b>
-            </FootText>
-            <FootSep />
-            <span className="shrink-0">{cacheShare.toFixed(1)}%</span>
-          </MetricFoot>
-        </Metric>
-        <Metric label={t('common.pageCredits')} icon={<Wallet />}>
-          <MetricValue value={creditsText(pageCredits)} unit={t('dailyStats.unitCredits')} />
-          <MetricFoot className="min-w-0">
-            <FootText>
-              {t('dailyStats.detailAvgCredits')}{' '}
-              <b className="font-semibold text-ink-2">{creditsText(avgCredits)}</b>
-            </FootText>
-          </MetricFoot>
-        </Metric>
-        <Metric label={t('common.pageCost')} icon={<DollarSign />}>
-          <MetricValue value={formatCost(pageCost)} />
-          <MetricFoot className="min-w-0">
-            <FootText>
-              {t('dailyStats.detailAvgCost')}{' '}
-              <b className="font-semibold text-ink-2">{formatCost(avgCost)}</b>
-            </FootText>
           </MetricFoot>
         </Metric>
       </MetricsBar>
@@ -206,12 +336,8 @@ export function weekdayLabel(date: string): string {
   return new Date(`${date}T00:00:00Z`).toLocaleDateString(localeTag(), { weekday: 'short', timeZone: 'UTC' })
 }
 
-/** 起始 / 结束两个日期输入框共用的样式（改一处即两边同步） */
-const DATE_INPUT_CLASS =
-  'h-9 rounded-[7px] border border-transparent bg-surface-2 px-3 font-mono text-[12.5px] text-ink shadow-hair outline-none focus-visible:border-brand'
-
 /**
- * 自定义区间日期对话框：两个原生 date input（YYYY-MM-DD 由浏览器保证）+ 应用/取消。
+ * 自定义区间日期对话框：两个自定义 DatePicker（YYYY-MM-DD）+ 应用/取消。
  * 非法（任一为空或起始>结束）时点应用显示红字提示、不关弹窗不发请求；
  * 取消/遮罩/ESC 由 onOpenChange(false) 上抛，调用方 range 不变即回退前一 tab。
  * 重开时用上次已应用区间回填（切走再切回不重弹窗，但重开保留上一次选择）。
@@ -228,6 +354,8 @@ export function CustomRangeDialog({
   initial: CustomRange | null
 }) {
   const { t } = useTranslation()
+  const fromId = useId()
+  const toId = useId()
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
   const [touched, setTouched] = useState(false)
@@ -255,32 +383,44 @@ export function CustomRangeDialog({
         </DialogHeader>
 
         <div className="grid grid-cols-1 gap-4 py-2 sm:grid-cols-2">
-          <label className="flex flex-col gap-1.5">
-            <span className="text-[12px] font-medium text-ink-2">{t('dailyStats.customFromLabel')}</span>
-            <input
-              type="date"
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={fromId} className="text-[12px] font-medium text-ink-2">
+              {t('dailyStats.customFromLabel')}
+            </label>
+            <DatePicker
+              id={fromId}
+              aria-label={t('dailyStats.customFromLabel')}
               value={from}
               max={todayCst}
-              onChange={(e) => {
-                setFrom(e.target.value)
+              today={todayCst}
+              rangeStart={from}
+              rangeEnd={to}
+              align="start"
+              onChange={(next) => {
+                setFrom(next)
                 setTouched(true)
               }}
-              className={DATE_INPUT_CLASS}
             />
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-[12px] font-medium text-ink-2">{t('dailyStats.customToLabel')}</span>
-            <input
-              type="date"
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={toId} className="text-[12px] font-medium text-ink-2">
+              {t('dailyStats.customToLabel')}
+            </label>
+            <DatePicker
+              id={toId}
+              aria-label={t('dailyStats.customToLabel')}
               value={to}
               max={todayCst}
-              onChange={(e) => {
-                setTo(e.target.value)
+              today={todayCst}
+              rangeStart={from}
+              rangeEnd={to}
+              align="end"
+              onChange={(next) => {
+                setTo(next)
                 setTouched(true)
               }}
-              className={DATE_INPUT_CLASS}
             />
-          </label>
+          </div>
         </div>
 
         {/* 仅在用户改过且非法时提示（初次打开的空输入不红字轰炸）。

@@ -4,13 +4,36 @@ use serde::Serialize;
 
 use super::aggregate::{DailyKey, DayTotals, cst_date_of};
 use super::pagination::{UsageRecordItem, UsageRecordsPage};
-use super::{UsageRecord, UsageTracker, get_k_ref};
+use super::{ModelUsage, UsageRecord, UsageTracker, get_k_ref};
 
 /// 单日明细查询的截断上限（既有行为，保持不变）
 const MAX_DAILY_TOTAL: usize = 2000;
 /// 区间明细查询的截断上限：降序保留最新 10000 条（OpenSpec T6 用户裁决值；
 /// 独立于单 Key 明细存量上限 MAX_RECORDS_PER_KEY）
 const MAX_RANGE_TOTAL: usize = 10_000;
+
+/// 使用日志查询过滤条件（按 API Key 与/或 账号过滤；None 表示不过滤该维度）
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UsageFilter {
+    pub api_key_id: Option<u32>,
+    pub credential_id: Option<u64>,
+}
+
+impl UsageFilter {
+    pub(crate) fn matches_daily_key(&self, k: &DailyKey) -> bool {
+        self.api_key_id.is_none_or(|id| k.api_key_id == id)
+            && self
+                .credential_id
+                .is_none_or(|cid| k.credential_id == Some(cid))
+    }
+
+    pub(crate) fn matches_record(&self, r: &UsageRecord) -> bool {
+        self.api_key_id.is_none_or(|id| r.api_key_id == id)
+            && self
+                .credential_id
+                .is_none_or(|cid| r.credential_id == Some(cid))
+    }
+}
 
 /// 按日期汇总的用量
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +77,28 @@ pub struct CredentialDaySummary {
 #[serde(rename_all = "camelCase")]
 pub struct CredentialRangeSummary {
     pub credential_id: u64,
+    /// 区间起始 CST 日期（含），格式 YYYY-MM-DD
+    pub from_date: String,
+    /// 区间结束 CST 日期（含），恒为今日
+    pub to_date: String,
+    pub total_requests: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost: f64,
+    pub total_credits: f64,
+    /// 节省的 credits 总量（仅含有 credits_used 的记录）
+    pub total_credits_saved: f64,
+    /// 累计 cache 命中的输入 tokens（None 按 0 计入）
+    pub total_cache_read_tokens: u64,
+}
+
+/// 指定 API Key 在 CST 最近 N 天（含今日）的用量汇总
+///
+/// 数据源为日汇总，不受明细分页与单 Key 留存上限影响。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeyRangeSummary {
+    pub api_key_id: u32,
     /// 区间起始 CST 日期（含），格式 YYYY-MM-DD
     pub from_date: String,
     /// 区间结束 CST 日期（含），恒为今日
@@ -174,14 +219,57 @@ impl UsageTracker {
         }
     }
 
+    /// 按 CST（UTC+8）聚合指定 API Key 最近 N 天（含今日）的用量。
+    ///
+    /// 口径与 `get_range_summary_for_credential` 一致：区间 [今日-(days-1), 今日]，
+    /// 读日汇总。无记录时返回零值汇总（不报错）。
+    pub fn get_range_summary_for_key(&self, api_key_id: u32, days: u32) -> ApiKeyRangeSummary {
+        const MAX_RANGE_DAYS: u32 = 366;
+        let days = days.clamp(1, MAX_RANGE_DAYS);
+        let cst = FixedOffset::east_opt(8 * 3600).unwrap();
+        let today = chrono::Utc::now().with_timezone(&cst).date_naive();
+        let from_s = (today - chrono::Duration::days((days - 1) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let to_s = today.format("%Y-%m-%d").to_string();
+
+        // YYYY-MM-DD 字典序即时间序
+        let mut total = DayTotals::default();
+        for (k, t) in self.daily.read().iter_key(api_key_id) {
+            if from_s.as_str() <= k.date.as_str() && k.date.as_str() <= to_s.as_str() {
+                total.merge(t);
+            }
+        }
+        ApiKeyRangeSummary {
+            api_key_id,
+            from_date: from_s,
+            to_date: to_s,
+            total_requests: total.requests,
+            total_input_tokens: total.input_tokens,
+            total_output_tokens: total.output_tokens,
+            total_cache_read_tokens: total.cache_read_tokens,
+            total_cost: total.cost,
+            total_credits: total.credits,
+            total_credits_saved: total.credits_saved,
+        }
+    }
+
     /// 按 CST（UTC+8）日期聚合所有请求，返回按日期降序的汇总列表
     ///
     /// 读日汇总而非明细缓冲：已结束的日期不会随新请求到来而减少。
+    #[cfg(test)]
     pub fn get_daily_summaries(&self) -> Vec<DailySummary> {
+        self.get_daily_summaries_filtered(UsageFilter::default())
+    }
+
+    /// 按 CST（UTC+8）日期聚合满足过滤条件（API Key / 账号）的请求，返回按日期降序的汇总列表
+    pub fn get_daily_summaries_filtered(&self, filter: UsageFilter) -> Vec<DailySummary> {
         use std::collections::BTreeMap;
         let mut map: BTreeMap<String, DayTotals> = BTreeMap::new();
         for (k, t) in self.daily.read().iter() {
-            map.entry(k.date.clone()).or_default().merge(t);
+            if filter.matches_daily_key(k) {
+                map.entry(k.date.clone()).or_default().merge(t);
+            }
         }
         let mut result: Vec<DailySummary> = map
             .into_iter()
@@ -200,14 +288,71 @@ impl UsageTracker {
         result
     }
 
+    /// 按模型聚合日汇总：range 为 CST 闭区间 [from, to]，None 表示不限日期；叠加 API Key / 账号过滤。
+    /// 读日汇总而非明细缓冲，只含已完成请求，不受明细截断影响；按 credits 降序。
+    pub fn get_model_summaries_filtered(
+        &self,
+        range: Option<(&str, &str)>,
+        filter: UsageFilter,
+    ) -> Vec<ModelUsage> {
+        use std::collections::BTreeMap;
+        let mut map: BTreeMap<String, DayTotals> = BTreeMap::new();
+        for (k, t) in self.daily.read().iter() {
+            if !filter.matches_daily_key(k) {
+                continue;
+            }
+            if range.is_some_and(|(from, to)| k.date.as_str() < from || k.date.as_str() > to) {
+                continue;
+            }
+            map.entry(k.model.clone()).or_default().merge(t);
+        }
+        let mut result: Vec<ModelUsage> = map
+            .into_iter()
+            .map(|(model, t)| ModelUsage {
+                model,
+                requests: t.requests,
+                input_tokens: t.input_tokens as i64,
+                output_tokens: t.output_tokens as i64,
+                cost: t.cost,
+                credits: t.credits,
+                credits_saved: t.credits_saved,
+            })
+            .collect();
+        result.sort_by(|a, b| {
+            b.credits
+                .total_cmp(&a.credits)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        result
+    }
+
     /// 分页查询指定 CST（UTC+8）日期的原始记录，硬限总量 2000 条
     ///（from == to == date 的薄包装，与区间版共用管线）
+    #[cfg(test)]
     pub fn get_records_paged_by_date(
         &self,
         date: &str,
         page: usize,
         page_size: usize,
         credential_labels: &std::collections::HashMap<u64, String>,
+    ) -> UsageRecordsPage {
+        self.get_records_paged_by_date_filtered(
+            date,
+            page,
+            page_size,
+            credential_labels,
+            UsageFilter::default(),
+        )
+    }
+
+    /// 分页查询指定 CST（UTC+8）日期且满足过滤条件的原始记录，硬限总量 2000 条
+    pub fn get_records_paged_by_date_filtered(
+        &self,
+        date: &str,
+        page: usize,
+        page_size: usize,
+        credential_labels: &std::collections::HashMap<u64, String>,
+        filter: UsageFilter,
     ) -> UsageRecordsPage {
         self.paginate_records_in_range(
             date,
@@ -216,11 +361,13 @@ impl UsageTracker {
             page_size,
             credential_labels,
             MAX_DAILY_TOTAL,
+            filter,
         )
     }
 
     /// 分页查询 CST（UTC+8）闭区间 [from, to]（含两端）的原始记录，
     /// 按时间降序保留最新 10000 条后再分页
+    #[cfg(test)]
     pub fn get_records_paged_by_date_range(
         &self,
         from: &str,
@@ -229,6 +376,27 @@ impl UsageTracker {
         page_size: usize,
         credential_labels: &std::collections::HashMap<u64, String>,
     ) -> UsageRecordsPage {
+        self.get_records_paged_by_date_range_filtered(
+            from,
+            to,
+            page,
+            page_size,
+            credential_labels,
+            UsageFilter::default(),
+        )
+    }
+
+    /// 分页查询 CST（UTC+8）闭区间 [from, to]（含两端）且满足过滤条件的原始记录，
+    /// 按时间降序保留最新 10000 条后再分页
+    pub fn get_records_paged_by_date_range_filtered(
+        &self,
+        from: &str,
+        to: &str,
+        page: usize,
+        page_size: usize,
+        credential_labels: &std::collections::HashMap<u64, String>,
+        filter: UsageFilter,
+    ) -> UsageRecordsPage {
         self.paginate_records_in_range(
             from,
             to,
@@ -236,11 +404,13 @@ impl UsageTracker {
             page_size,
             credential_labels,
             MAX_RANGE_TOTAL,
+            filter,
         )
     }
 
-    /// 单日/区间明细共用管线：CST 日期闭区间过滤（YYYY-MM-DD 字典序即时间序）
+    /// 单日/区间明细共用管线：按 API Key / 账号过滤 + CST 日期闭区间过滤（YYYY-MM-DD 字典序即时间序）
     /// → 降序排序 → 按上限截断 → 分页 → DTO 映射
+    #[allow(clippy::too_many_arguments)]
     fn paginate_records_in_range(
         &self,
         from: &str,
@@ -249,6 +419,7 @@ impl UsageTracker {
         page_size: usize,
         credential_labels: &std::collections::HashMap<u64, String>,
         max_total: usize,
+        filter: UsageFilter,
     ) -> UsageRecordsPage {
         let page_size = page_size.clamp(1, 500);
         let cst = FixedOffset::east_opt(8 * 3600).unwrap();
@@ -258,6 +429,9 @@ impl UsageTracker {
             records
                 .iter()
                 .filter(|r| {
+                    if !filter.matches_record(r) {
+                        return false;
+                    }
                     let d = r
                         .created_at
                         .with_timezone(&cst)

@@ -7,6 +7,8 @@ import {
   createChatSession,
   deleteChatSession,
   getChatSession,
+  renameChatSession,
+  setChatSessionPinned,
   updateChatSession,
 } from '@/api/credentials'
 import { CHAT_SESSIONS_KEY } from '@/hooks/use-credentials'
@@ -169,6 +171,13 @@ export function usePlayground() {
   const messagesRef = useRef(messages)
   messagesRef.current = messages
   const activeIdRef = useRef(activeId)
+  /**
+   * 当前 messages 实际属于哪个会话，消息载入或新建成功后才赋值，恢复上次会话期间为 null。
+   * 点击切换时 activeId 会先于消息乐观更新，加载失败时据此回滚到仍在显示的那个会话；
+   * 恢复期间回滚到 null 即回到空白新对话，不会停在「高亮会话 X 但消息为空」的状态
+   * （此时发送会用单条消息整体覆盖 X 的历史）
+   */
+  const displayedIdRef = useRef<string | null>(null)
   /** 每次切换 / 新建 / 删除当前会话时自增，用于丢弃过期的异步结果 */
   const epochRef = useRef(0)
   /** 保存请求串行执行，避免同一会话的多次 PUT 乱序到达 */
@@ -209,7 +218,10 @@ export function usePlayground() {
             return targetId
           }
           const meta = await createChatSession(deriveTitle(msgs), msgs)
-          if (epoch === epochRef.current) setActive(meta.id)
+          if (epoch === epochRef.current) {
+            displayedIdRef.current = meta.id
+            setActive(meta.id)
+          }
           void refreshList()
           return meta.id
         } catch (error) {
@@ -236,11 +248,16 @@ export function usePlayground() {
     if (used) setConfig((prev) => (prev.model === used ? prev : { ...prev, model: used }))
   }, [])
 
-  /** 载入会话消息（不检查是否已是当前会话）。失败时保留当前内容 */
+  /**
+   * 载入会话消息（不检查是否已是当前会话）。
+   * 点击后立即把目标会话设为当前（侧边栏高亮、顶部标题马上切换），消息区显示加载态；
+   * 加载失败时回滚到仍在显示的会话并保留当前内容
+   */
   const openSession = useCallback(
     async (id: string) => {
       const epoch = ++epochRef.current
       setLoading(true)
+      setActive(id)
       try {
         await saveChainRef.current // 等待上一次保存落地，避免读到旧数据
         const session = await getChatSession<ChatMessage>(id)
@@ -248,18 +265,22 @@ export function usePlayground() {
         const loaded = normalizeMessages(session.messages)
         setMessages(loaded)
         restoreSessionModel(loaded)
-        setActive(id)
+        displayedIdRef.current = id
         setViewKey((k) => k + 1)
       } catch (error) {
         if (epoch !== epochRef.current) return
         const notFound = (error as { response?: { status?: number } })?.response?.status === 404
-        if (notFound) {
-          // 会话已被删除（例如在另一个窗口）
+        if (notFound && displayedIdRef.current === id) {
+          // 当前显示的会话已被删除（例如在另一个窗口）
           setMessages([])
+          displayedIdRef.current = null
           setActive(null)
           void refreshList()
         } else {
-          toast.error(t('playground.loadFailed', { message: extractErrorMessage(error) }))
+          // 非 404，或 404 的目标并非已显示会话：回滚乐观切换，保留当前内容
+          setActive(displayedIdRef.current)
+          if (notFound) void refreshList()
+          else toast.error(t('playground.loadFailed', { message: extractErrorMessage(error) }))
         }
       } finally {
         if (epoch === epochRef.current) setLoading(false)
@@ -482,6 +503,7 @@ export function usePlayground() {
     epochRef.current++
     dirtyRef.current = false
     setMessages([])
+    displayedIdRef.current = null
     setActive(null)
     setLoading(false)
     setViewKey((k) => k + 1)
@@ -504,12 +526,19 @@ export function usePlayground() {
         await saveChainRef.current // 等待待落地的保存，避免随后到达的 PUT 命中已删除的会话
         await deleteChatSession(id)
         void refreshList()
-        if (id === activeIdRef.current) startNew()
+        if (id === displayedIdRef.current) {
+          startNew()
+        } else if (id === activeIdRef.current) {
+          // 该会话仍在加载、尚未显示：取消这次加载并撤销乐观高亮，保留已显示会话的消息
+          epochRef.current++
+          setLoading(false)
+          setActive(displayedIdRef.current)
+        }
       } catch (error) {
         toast.error(t('playground.deleteFailed', { message: extractErrorMessage(error) }))
       }
     },
-    [refreshList, startNew, t],
+    [refreshList, setActive, startNew, t],
   )
 
   const clearSessions = useCallback(async () => {
@@ -523,6 +552,38 @@ export function usePlayground() {
       toast.error(t('playground.deleteFailed', { message: extractErrorMessage(error) }))
     }
   }, [refreshList, startNew, t])
+
+  /** 将会话元数据变更（重命名 / 置顶）排入 saveChainRef 串行执行，避免与消息保存请求乱序覆盖 */
+  const enqueueMetaTask = useCallback(
+    (action: () => Promise<unknown>, errorKey: 'playground.renameFailed' | 'playground.pinFailed'): Promise<boolean> => {
+      const task = async (): Promise<boolean> => {
+        try {
+          await action()
+          void refreshList()
+          return true
+        } catch (error) {
+          toast.error(t(errorKey, { message: extractErrorMessage(error) }))
+          return false
+        }
+      }
+      const next = saveChainRef.current.then(task, task)
+      saveChainRef.current = next
+      return next
+    },
+    [refreshList, t],
+  )
+
+  const renameSession = useCallback(
+    (id: string, title: string): Promise<boolean> =>
+      enqueueMetaTask(() => renameChatSession(id, title), 'playground.renameFailed'),
+    [enqueueMetaTask],
+  )
+
+  const togglePinSession = useCallback(
+    (id: string, pinned: boolean): Promise<boolean> =>
+      enqueueMetaTask(() => setChatSessionPinned(id, pinned), 'playground.pinFailed'),
+    [enqueueMetaTask],
+  )
 
   const updateConfig = useCallback(<K extends keyof PlaygroundConfig>(key: K, value: PlaygroundConfig[K]) => {
     setConfig((prev) => ({ ...prev, [key]: value }))
@@ -542,6 +603,8 @@ export function usePlayground() {
     selectSession,
     deleteSession,
     clearSessions,
+    renameSession,
+    togglePinSession,
     updateConfig,
   }
 }

@@ -24,6 +24,7 @@ mod tests {
     fn test_guess_owned_by_known_and_unknown_prefixes() {
         assert_eq!(guess_owned_by("claude-sonnet-4.6"), "anthropic");
         assert_eq!(guess_owned_by("gpt-5.6-sol"), "openai");
+        assert_eq!(guess_owned_by("gpt-6.2-astra"), "openai");
         assert_eq!(guess_owned_by("auto"), "kiro");
         assert_eq!(guess_owned_by("deepseek-3.2"), "deepseek");
         assert_eq!(guess_owned_by("minimax-m2.5"), "minimax");
@@ -211,6 +212,26 @@ mod tests {
     }
 
     #[test]
+    fn test_fable_5_2_present() {
+        let m = find_by_id("claude-fable-5-2").expect("claude-fable-5-2 应存在");
+        assert_eq!(m.max_tokens, 128000);
+        assert_eq!(m.owned_by, "anthropic");
+        assert_eq!(m.display_name, "Claude Fable 5.2");
+        let mt = find_by_id("claude-fable-5-2-thinking").expect("claude-fable-5-2-thinking 应存在");
+        assert_eq!(mt.max_tokens, 128000);
+        assert_eq!(mt.display_name, "Claude Fable 5.2 (Thinking)");
+        // 静态列表里的 ID 必须能被映射到 5.2，而不是 5 / 5.1
+        assert_eq!(
+            crate::anthropic::converter::map_model(&m.id),
+            Some("claude-fable-5.2".to_string())
+        );
+        assert_eq!(
+            crate::anthropic::converter::map_model(&mt.id),
+            Some("claude-fable-5.2".to_string())
+        );
+    }
+
+    #[test]
     fn test_haiku_4_5_max_tokens_unchanged() {
         // 回归：haiku-4-5 max_tokens 维持 64000
         let m = find_by_id("claude-haiku-4-5-20251001").expect("haiku 条目缺失");
@@ -248,6 +269,38 @@ mod tests {
         // 回归：相邻条目不受影响
         assert!(list.iter().any(|m| m.id == "kimi-k3"));
         assert!(list.iter().any(|m| m.id == "gpt-5.6-sol"));
+    }
+
+    #[test]
+    fn test_build_model_list_includes_gpt_6_2_astra() {
+        let list = build_model_list();
+        let astra = list.iter().find(|m| m.id == "gpt-6.2-astra").unwrap();
+        assert_eq!(astra.owned_by, "openai");
+        assert_eq!(astra.display_name, "GPT 6.2 Astra");
+        assert_eq!(astra.max_tokens, 32000);
+        assert_eq!(
+            crate::anthropic::converter::map_model(&astra.id),
+            Some("gpt-6.2-astra".to_string())
+        );
+
+        // 回归：相邻条目不受影响
+        assert!(list.iter().any(|m| m.id == "gpt-5.6-luna"));
+    }
+
+    #[test]
+    fn test_build_model_list_includes_gpt_6_luna() {
+        let list = build_model_list();
+        let luna = list.iter().find(|m| m.id == "gpt-6-luna").unwrap();
+        assert_eq!(luna.owned_by, "openai");
+        assert_eq!(luna.display_name, "GPT 6 Luna");
+        assert_eq!(luna.max_tokens, 32000);
+        assert_eq!(
+            crate::anthropic::converter::map_model(&luna.id),
+            Some("gpt-6-luna".to_string())
+        );
+
+        // 回归：5.6 Luna 仍独立存在
+        assert!(list.iter().any(|m| m.id == "gpt-5.6-luna"));
     }
 
     #[test]
