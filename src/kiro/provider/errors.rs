@@ -1,5 +1,7 @@
 //! 错误分类与退避：重试/限流退避延迟、月度限额与 Profile ARN 错误判定、请求体改写。
 use std::time::Duration;
+
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use tokio::time::sleep;
 
 use crate::anthropic::converter::native_thinking_supported;
@@ -15,6 +17,50 @@ const THROTTLE_JITTER_MAX_MS: u64 = 1500;
 const RETRY_BACKOFF_MAX_EXPONENT: usize = 6;
 const RPM_GATE_DEFAULT_WAIT_SECS: u64 = 3;
 const RPM_GATE_MAX_WAIT_SECS: u64 = 5;
+/// 账号级限流退避（对齐 Kiro IDE QClientRetryStrategy）：1s 起翻倍，±20% 抖动，上限 20s
+const ACCOUNT_THROTTLE_BASE_MS: u64 = 1000;
+const ACCOUNT_THROTTLE_MAX_MS: u64 = 20_000;
+const ACCOUNT_THROTTLE_JITTER_PCT: u64 = 20;
+const ACCOUNT_THROTTLE_MAX_EXPONENT: usize = 5;
+
+/// 账号级限流原因：上游按账号计速率，换端点不会解除
+const ACCOUNT_THROTTLE_REASONS: [&str; 2] = [
+    "USER_REQUEST_RATE_EXCEEDED",
+    "CREDIT_CONSUMPTION_RATE_EXCEEDED",
+];
+
+/// 代理内愿意等待的上游 429 等待上限；上游要求更久时直接返回客户端
+pub(crate) const UPSTREAM_RETRY_AFTER_MAX: Duration = Duration::from_secs(20);
+
+/// 429 重试耗尽（或放弃）后返回的错误。
+///
+/// `Display` 与原 `"{api_type} API 请求失败: {status} {body}"` 文案一致，
+/// 依赖 "429" 字符串匹配的调用方不受影响；handler 可 downcast 取等待提示。
+#[derive(Debug)]
+pub(crate) struct UpstreamThrottled {
+    pub(crate) message: String,
+    /// 上游给出的等待时间（响应头或 `retryAfterMilliseconds`）
+    pub(crate) retry_after: Option<Duration>,
+    /// 是否账号级限流（见 [`ACCOUNT_THROTTLE_REASONS`]）
+    pub(crate) account_level: bool,
+}
+
+impl std::fmt::Display for UpstreamThrottled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UpstreamThrottled {}
+
+/// 429 分支的处理决策
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ThrottleAction {
+    /// 等待后重试
+    Retry(Duration),
+    /// 停止重试，直接返回 429
+    GiveUp,
+}
 
 impl KiroProvider {
     pub(crate) fn retry_delay(attempt: usize) -> Duration {
@@ -37,6 +83,74 @@ impl KiroProvider {
         let capped = base.min(THROTTLE_MAX_MS);
         let jitter = fastrand::u64(0..=THROTTLE_JITTER_MAX_MS);
         Duration::from_millis(capped.saturating_add(jitter))
+    }
+
+    /// 账号级限流退避：1s、2s、4s…（上限 20s），±20% 抖动
+    pub(crate) fn account_throttle_delay(attempt: usize) -> Duration {
+        let base = ACCOUNT_THROTTLE_BASE_MS
+            .saturating_mul(1u64 << attempt.min(ACCOUNT_THROTTLE_MAX_EXPONENT))
+            .min(ACCOUNT_THROTTLE_MAX_MS);
+        let jitter = base * ACCOUNT_THROTTLE_JITTER_PCT / 100;
+        Duration::from_millis(base - jitter + fastrand::u64(0..=jitter * 2))
+    }
+
+    /// 429 响应体的 reason（或 error.reason）是否为账号级限流
+    pub(crate) fn is_account_rate_limited(body: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+            return false;
+        };
+        [value.get("reason"), value.pointer("/error/reason")]
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .any(|r| ACCOUNT_THROTTLE_REASONS.contains(&r))
+    }
+
+    /// 上游 429 给出的等待时间，按 Kiro 客户端的读取顺序：
+    /// `x-amzn-kiro-ratelimit-retry-after`（ms，IDE）→ `x-amz-retry-after`（ms，kiro-cli）
+    /// → 响应体 `retryAfterMilliseconds` → `Retry-After`（秒）。0 或无法解析视为未给出。
+    pub(crate) fn upstream_retry_after(headers: &HeaderMap, body: &str) -> Option<Duration> {
+        let header_u64 = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+        };
+        header_u64("x-amzn-kiro-ratelimit-retry-after")
+            .or_else(|| header_u64("x-amz-retry-after"))
+            .map(Duration::from_millis)
+            .or_else(|| {
+                serde_json::from_str::<serde_json::Value>(body)
+                    .ok()?
+                    .get("retryAfterMilliseconds")?
+                    .as_f64()
+                    .filter(|ms| ms.is_finite() && *ms > 0.0)
+                    .map(|ms| Duration::from_millis(ms.ceil() as u64))
+            })
+            .or_else(|| header_u64(RETRY_AFTER.as_str()).map(Duration::from_secs))
+    }
+
+    /// 429 后的处理决策。
+    ///
+    /// - 多账号池：沿用原退避并切换账号（等待提示只针对当前账号）
+    /// - 单账号池：上游给了等待时间且 ≤ 20s 按其等待，> 20s 停止重试；
+    ///   未给出时账号级限流按 1s/2s 退避，其余沿用原退避
+    pub(crate) fn throttle_action(
+        small_pool: bool,
+        account_level: bool,
+        retry_after: Option<Duration>,
+        attempt: usize,
+    ) -> ThrottleAction {
+        if !small_pool {
+            return ThrottleAction::Retry(Self::throttle_delay(attempt));
+        }
+        match retry_after {
+            Some(d) if d > UPSTREAM_RETRY_AFTER_MAX => ThrottleAction::GiveUp,
+            Some(d) => ThrottleAction::Retry(d),
+            None if account_level => ThrottleAction::Retry(Self::account_throttle_delay(attempt)),
+            None => ThrottleAction::Retry(Self::throttle_delay(attempt)),
+        }
     }
 
     /// RPM 硬限制：精确等待到下一个 slot 释放（上限 5s，短兜底避免长尾阻塞）
@@ -79,10 +193,11 @@ impl KiroProvider {
     }
 
     pub(crate) fn is_monthly_request_limit(body: &str) -> bool {
-        if body.contains("MONTHLY_REQUEST_COUNT") {
-            return true;
-        }
+        body.contains("MONTHLY_REQUEST_COUNT") || Self::has_monthly_request_reason(body)
+    }
 
+    /// body 为 JSON 且 `reason` / `error.reason` 等于 MONTHLY_REQUEST_COUNT（不接受裸子串）
+    fn has_monthly_request_reason(body: &str) -> bool {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
             return false;
         };
@@ -99,6 +214,17 @@ impl KiroProvider {
             .pointer("/error/reason")
             .and_then(|v| v.as_str())
             .is_some_and(|v| v == "MONTHLY_REQUEST_COUNT")
+    }
+
+    /// 额度耗尽响应判定：IDE 形态上游返回 402；kiro-cli 形态（cliProtocol）按 AWS JSON RPC
+    /// 返回 400 + ServiceQuotaExceededException。400 必须先于 profileArn 等 400 分支判定，
+    /// 且只认结构化 reason：裸子串可能来自上游回显的请求片段，误判会禁用账号至下个自然月。
+    pub(crate) fn is_quota_exhausted_response(status: u16, body: &str) -> bool {
+        match status {
+            402 => Self::is_monthly_request_limit(body),
+            400 => Self::has_monthly_request_reason(body),
+            _ => false,
+        }
     }
 
     /// 检测数据面 400 是否为"账号缺少 profileArn"类错误。
@@ -125,7 +251,7 @@ impl KiroProvider {
     ///   上游数据面对所有账号都要求该字段存在，缺失会 400 "profileArn is required"
     /// - JSON 解析失败 → 原样返回，不阻断请求
     pub(crate) fn rewrite_profile_arn(body: &str, credentials: &KiroCredentials) -> String {
-        Self::rewrite_request_body(body, credentials, false)
+        Self::rewrite_request_body(body, credentials, false, false)
     }
 
     /// 单次解析管线：profileArn 改写 + 账号级 thinking 开关判定合并处理，
@@ -135,14 +261,18 @@ impl KiroProvider {
     /// - `thinking_adaptive_requested`：客户端请求了 adaptive thinking（与 converter
     ///   注入层判定一致，enabled 不计入），当前未被本函数消费（thinking 是否生效仅由
     ///   账号开关决定），保留参数以避免 retry.rs 透传链联动改动
-    /// - MCP 路径复用（`rewrite_profile_arn`）传 false；MCP 请求体无 `modelId`，
-    ///   不会触发 thinking 注入
+    /// - MCP 路径复用（`rewrite_profile_arn`）对 `thinking_adaptive_requested` 与 `cli`
+    ///   均传 false；MCP 请求体无 `modelId` 与 `conversationState`，不会触发 thinking 注入
+    ///   或 cli 改写
+    /// - `cli` 为 true 时按 kiro-cli 形态改写 origin 并去掉 history 的 `modelId`
+    ///   （见 `apply_cli_body`）
     /// - 账号开关 `thinkingAdaptive` 是 thinking 的最终裁决：关闭 = 剥离（即使客户端
     ///   请求了）；开启 = 对支持的模型强制注入（即使客户端未请求）
     pub(crate) fn rewrite_request_body(
         body: &str,
         credentials: &KiroCredentials,
         _thinking_adaptive_requested: bool,
+        cli: bool,
     ) -> String {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body) else {
             return body.to_string();
@@ -191,7 +321,52 @@ impl KiroProvider {
             Self::inject_native_thinking(&mut value);
         }
 
+        if cli {
+            Self::apply_cli_body(&mut value);
+        }
+
         serde_json::to_string(&value).unwrap_or_else(|_| body.to_string())
+    }
+
+    /// kiro-cli 请求形态的请求体改写（由配置开关 `cliProtocol` 控制，对齐 kiro.rs / codex2api）：
+    /// - currentMessage 与 history 中 `userInputMessage.origin` 的 `AI_EDITOR` → `KIRO_CLI`
+    ///   （只改消息自身字段，不碰工具结果等正文）
+    /// - 删除 history 中的 `userInputMessage.modelId`（currentMessage 保留）
+    /// - 保留 `agentContinuationId`：真实 kiro-cli 不发该字段，但去掉会影响上游缓存，
+    ///   且没有证据表明上游据此识别客户端，故有意与 kiro-cli 保持这一处差异
+    /// - 无 `conversationState`（如 MCP 请求体）→ 不改动
+    fn apply_cli_body(value: &mut serde_json::Value) {
+        let Some(state) = value
+            .get_mut("conversationState")
+            .and_then(|s| s.as_object_mut())
+        else {
+            return;
+        };
+        let rewrite = |message: &mut serde_json::Value, history: bool| {
+            let Some(user) = message
+                .get_mut("userInputMessage")
+                .and_then(|u| u.as_object_mut())
+            else {
+                return;
+            };
+            if user.get("origin").and_then(|o| o.as_str()) == Some("AI_EDITOR") {
+                user.insert(
+                    "origin".to_string(),
+                    serde_json::Value::String("KIRO_CLI".to_string()),
+                );
+            }
+            if history {
+                user.remove("modelId");
+            }
+        };
+        if let Some(current) = state.get_mut("currentMessage") {
+            rewrite(current, false);
+        }
+        if let Some(history) = state.get_mut("history").and_then(|h| h.as_array_mut()) {
+            for entry in history {
+                rewrite(entry, true);
+            }
+        }
     }
 
     /// 账号开关开启时强制注入原生 `thinking: {"type": "adaptive"}`。

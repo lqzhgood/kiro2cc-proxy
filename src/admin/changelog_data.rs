@@ -69,18 +69,44 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
-            version: "3.6.3".to_string(),
+            version: "3.6.5".to_string(),
+            is_latest: false,
+            groups: vec![fix_group(vec![Bilingual::new(
+                "修复 cliProtocol 形态下上游以 400 返回额度耗尽时账号不被禁用、不故障转移的问题（#76）",
+                "Fixed accounts not being disabled or failed over when the upstream reports quota exhaustion as HTTP 400 in cliProtocol mode (#76)",
+            )])],
+        },
+        ReleaseNote {
+            version: "3.6.4".to_string(),
             is_latest: false,
             groups: vec![
                 feat_group(vec![Bilingual::new(
-                    "新增实验性配置 ideIdentity（默认关闭，重启生效）：开启后请求头对齐 Kiro IDE 1.4.121，用于排查 Student 等账号被按客户端身份限流的 429",
-                    "Added the experimental ideIdentity setting (off by default, restart required): when enabled, request headers match Kiro IDE 1.4.121, to help diagnose 429 errors on accounts such as Student plans that are rate limited by client identity",
+                    "cliProtocol 改为设置页全局开关，默认开启",
+                    "cliProtocol is now a global switch on the settings page, enabled by default",
                 )]),
-                fix_group(vec![Bilingual::new(
-                    "修复重试次数把已禁用账号算进账号池的问题：只启用 1 个账号时不再按 9 次重试",
-                    "Fixed retry budgeting counting disabled accounts in the pool: with a single enabled account, requests no longer retry up to 9 times",
+                improve_group(vec![Bilingual::new(
+                    "复用控制面 HTTP Client，消除 h2 GoAway 断链；收敛 DEBUG 日志范围并拆分前端 chunk",
+                    "Reused the control-plane HTTP client to eliminate h2 GoAway disconnects, narrowed DEBUG logging, and split frontend chunks",
                 )]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "注册根路径 /，消除 HEAD / 探活 404",
+                        "Registered the root path / to remove 404 on HEAD / health probes",
+                    ),
+                    Bilingual::new(
+                        "Release 从 changelog_data 生成版本改动点，并加固解析器与发布校验",
+                        "Release notes are now generated from changelog_data, with a hardened parser and publish checks",
+                    ),
+                ]),
             ],
+        },
+        ReleaseNote {
+            version: "3.6.3".to_string(),
+            is_latest: false,
+            groups: vec![fix_group(vec![Bilingual::new(
+                "修复重试次数把已禁用账号算进账号池的问题：只启用 1 个账号时不再按 9 次重试",
+                "Fixed retry budgeting counting disabled accounts in the pool: with a single enabled account, requests no longer retry up to 9 times",
+            )])],
         },
         ReleaseNote {
             version: "3.6.2".to_string(),

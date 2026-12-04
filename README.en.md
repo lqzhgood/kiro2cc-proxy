@@ -10,7 +10,7 @@
 
 ![Admin Panel](docs/assets/admin-panel.png)
 
-> **✅ Supported Models: Claude Sonnet 5.5 / Claude Sonnet 5 / Claude Sonnet 4.5 / Claude Sonnet 4.6 / Claude Opus 5.5 / Claude Opus 5 / Claude Opus 4.5 / Claude Opus 4.6 / Claude Opus 4.7 / Claude Opus 4.8 / Claude Haiku 5.5 / Claude Haiku 4.5 / Claude Fable 5.2 / Claude Fable 5.1 / DeepSeek 3.2 / GLM-5 / MiniMax M2.1 / MiniMax M2.5 / Qwen3-Coder-Next / Kimi K3 / Grok 4.7 / GPT-5.6 Sol / GPT-5.6 Terra / GPT-5.6 Luna / GPT 6.2 Astra / GPT 6 Luna**
+> **✅ Supported Models: Claude Sonnet 5.5 / Claude Sonnet 5 / Claude Sonnet 4.5 / Claude Sonnet 4.6 / Claude Opus 5.5 / Claude Opus 5 / Claude Opus 4.5 / Claude Opus 4.6 / Claude Opus 4.7 / Claude Opus 4.8 / Claude Haiku 5.5 / Claude Haiku 4.5 / Claude Fable 5.2 / Claude Fable 5.1 / DeepSeek 3.2 / GLM-5 / MiniMax M2.1 / MiniMax M2.5 / Qwen3-Coder-Next / Kimi K3 / Grok 4.7 / Amazon Ergo / GPT-5.6 Sol / GPT-5.6 Terra / GPT-5.6 Luna / GPT 6.2 Astra / GPT 6 Luna**
 
 ### 📖 Quick Navigation
 
@@ -741,6 +741,25 @@ Override the global proxy for individual accounts:
 
 `proxyUrl: "direct"` forces direct connection for that account, ignoring any global proxy.
 
+### Per-Account Quota Reserve
+
+Configure a reserve floor per account (also editable in Admin UI under **Edit Account → Quota Protection**). When remaining credits reach the floor, the account is automatically paused and traffic fails over to the next available account, recovering automatically on the next reset cycle:
+
+```json
+[
+  {
+    "refreshToken": "token-a",
+    "authMethod": "social",
+    "reservePercent": 20,
+    "reserveCredits": 1000
+  }
+]
+```
+
+- `reservePercent` (optional, `(0, 100)`): percentage of the current plan total to reserve.
+- `reserveCredits` (optional, `> 0`): fixed credits amount to reserve.
+- When both are configured, the higher floor applies (`max(usageLimit * reservePercent / 100, reserveCredits)`).
+
 ### Region Priority
 
 **Auth Region** (token refresh): `account.authRegion` > `account.region` > `config.authRegion` > `config.region`
@@ -961,6 +980,7 @@ Any model name containing the following keywords is automatically mapped to the 
 | `*qwen*` | `qwen3-coder-next` |
 | `*kimi*` | `kimi-k3` |
 | `*grok*` | `grok-4.7` |
+| `*ergo*` | `amazon-ergo` |
 | `*gpt*` (including astra, or 6.2/6-2) | `gpt-6.2-astra` |
 | `*gpt*` (including luna with a version 6 marker, e.g. `gpt-6-luna`) | `gpt-6-luna` |
 | `*gpt*` (including terra) | `gpt-5.6-terra` |
@@ -1140,12 +1160,11 @@ This project is based on [kiro.rs](https://github.com/hank9999/kiro.rs). Thanks 
 Thanks to all the contributors of this project (in no particular order):
 
 - [jayus71](https://github.com/jayus71) — [#53](https://github.com/TsinHzl/kiro2cc-proxy/pull/53)
-- [fhy12130-afk](https://github.com/fhy12130-afk) — [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
+- [fhy12130-afk](https://github.com/fhy12130-afk) — [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
 - [kosuke-zhang](https://github.com/kosuke-zhang) — [#28](https://github.com/TsinHzl/kiro2cc-proxy/pull/28)
 - [lqzhgood](https://github.com/lqzhgood) — [#37](https://github.com/TsinHzl/kiro2cc-proxy/pull/37), [#35](https://github.com/TsinHzl/kiro2cc-proxy/pull/35), [#33](https://github.com/TsinHzl/kiro2cc-proxy/pull/33)
-- [freefish1218](https://github.com/freefish1218) — [#62](https://github.com/TsinHzl/kiro2cc-proxy/pull/62)
 - [xhsngdsan](https://github.com/xhsngdsan)
-- [zbjincheng](https://github.com/zbjincheng) — [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
+- [zbjincheng](https://github.com/zbjincheng) — [#75](https://github.com/TsinHzl/kiro2cc-proxy/pull/75), [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
 
 **thanks** — the following issues directly drove critical fixes:
 
@@ -1158,5 +1177,6 @@ Thanks to all the contributors of this project (in no particular order):
 - [SunNorthGod](https://github.com/SunNorthGod) — [#9](https://github.com/TsinHzl/kiro2cc-proxy/issues/9), [#8](https://github.com/TsinHzl/kiro2cc-proxy/issues/8)
 - [RecordingTheSmile](https://github.com/RecordingTheSmile) — [#44](https://github.com/TsinHzl/kiro2cc-proxy/issues/44)
 - [zbjincheng](https://github.com/zbjincheng) — [#70](https://github.com/TsinHzl/kiro2cc-proxy/issues/70), [#59](https://github.com/TsinHzl/kiro2cc-proxy/issues/59)
+- [tokenflows-org](https://github.com/tokenflows-org) — [#74](https://github.com/TsinHzl/kiro2cc-proxy/issues/74)
 
 > Thanks to everyone who has filed issues, shared feedback, and joined the discussions — you keep making this project better.

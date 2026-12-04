@@ -174,6 +174,10 @@ impl KiroProvider {
         &self.token_manager
     }
 
+    pub fn token_manager_arc(&self) -> Arc<MultiTokenManager> {
+        Arc::clone(&self.token_manager)
+    }
+
     /// 获取 API 基础 URL（使用 config 级 api_region + 默认 Ide 端点）
     #[cfg(test)]
     pub fn base_url(&self) -> String {
@@ -192,13 +196,13 @@ impl KiroProvider {
         .host
     }
 
-    /// 获取账号级 API 基础 URL（按指定 endpoint）
-    pub(crate) fn base_url_for(
-        &self,
-        _credentials: &KiroCredentials,
-        endpoint: &Endpoint,
-    ) -> String {
-        format!("https://{}/generateAssistantResponse", endpoint.host)
+    /// 获取 API 基础 URL（按指定 endpoint；`cli` 为 true 则使用 kiro-cli 的根路径 + x-amz-target 形态）
+    pub(crate) fn base_url_for(&self, endpoint: &Endpoint, cli: bool) -> String {
+        if cli {
+            format!("https://{}/", endpoint.host)
+        } else {
+            format!("https://{}/generateAssistantResponse", endpoint.host)
+        }
     }
 
     /// 获取账号级 MCP API URL（MCP 端点不走多端点 LB）

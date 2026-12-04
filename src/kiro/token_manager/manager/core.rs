@@ -1,14 +1,15 @@
 //! MultiTokenManager 核心：构造初始化、配置读取、每凭据 RPM 上限等基础能力。
 use super::super::entry::{CredentialEntry, DisabledReason, HealthStatus};
 use super::super::refresh::{
-    RefreshTokenInvalidError, is_token_expired, is_token_expiring_soon, refresh_token,
+    KIRO_HTTP_SHORT_TIMEOUT_SECS, RefreshTokenInvalidError, is_token_expired,
+    is_token_expiring_soon, refresh_token_with_client,
 };
 use super::super::types::{
-    CallContext, MultiTokenManager, STICKY_CACHE_TTL, STICKY_THROTTLE_EVICT_THRESHOLD,
-    StickyCacheEntry, TOKEN_REFRESH_COOLDOWN,
+    CallContext, HTTP_CLIENT_CACHE_MAX_ENTRIES, MultiTokenManager, STICKY_CACHE_TTL,
+    STICKY_THROTTLE_EVICT_THRESHOLD, StickyCacheEntry, TOKEN_REFRESH_COOLDOWN,
 };
 
-use crate::http_client::ProxyConfig;
+use crate::http_client::{ProxyConfig, build_client};
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
 use crate::model::config::Config;
@@ -117,6 +118,9 @@ impl MultiTokenManager {
                     last_refreshed_at: None,
                     rotation_bias: 0,
                     quota_exhausted_at: None,
+                    quota_reset_at: None,
+                    quota_reserve_fingerprint: None,
+                    identity_version: 0,
                 }
             })
             .collect();
@@ -154,6 +158,7 @@ impl MultiTokenManager {
 
         let load_balancing_mode = config.load_balancing_mode.clone();
         let max_rpm = config.max_rpm_per_credential;
+        let cli_protocol = config.cli_protocol;
         let manager = Self {
             config,
             proxy,
@@ -174,8 +179,13 @@ impl MultiTokenManager {
             persist_lock: Mutex::new(()),
             next_id_counter: AtomicU64::new(final_max_id),
             max_rpm_per_credential: AtomicU32::new(max_rpm),
+            cli_protocol: AtomicBool::new(cli_protocol),
             model_support: Mutex::new(HashMap::new()),
             model_support_refresh_lock: TokioMutex::new(()),
+            http_client_cache: Mutex::new(HashMap::new()),
+            balance_snapshots: Mutex::new(HashMap::new()),
+            balance_refresh_locks: Mutex::new(HashMap::new()),
+            balance_snapshot_seq: AtomicU64::new(0),
         };
 
         // 持久化历史最大 ID 计数器（即使本次没有新增账号，也要确保计数器文件与内存一致，
@@ -197,6 +207,9 @@ impl MultiTokenManager {
         // 加载持久化的统计数据（success_count, last_used_at, disabled_reason）
         manager.load_stats();
 
+        // 启动校验：若 credentials.json 已清除保留规则但 stats 仍残留 QuotaLimitReached，立即清理
+        manager.cleanup_stale_reserve_disables();
+
         // 启动即检查：跨自然月后自动恢复因额度用尽被禁用的账号
         manager.recover_expired_quota_disables();
 
@@ -208,7 +221,50 @@ impl MultiTokenManager {
         &self.config
     }
 
-    /// 获取每账号 RPM 上限（运行时热切换后的当前值；0 = 不限）
+    /// 获取（或懒创建并缓存）控制面共用的 `reqwest::Client`（按有效代理隔离连接池）。
+    ///
+    /// 复用 Client 可保持 HTTP/2 连接池与长连接复用，避免每次控制面请求新建并立即
+    /// drop Client 导致 `h2` 发送 `GoAway(NO_ERROR)` 拆链以及反复进行代理/TLS 握手。
+    pub(crate) fn http_client_for(
+        &self,
+        proxy: Option<&ProxyConfig>,
+    ) -> anyhow::Result<reqwest::Client> {
+        let key = proxy.cloned();
+        let mut cache = self.http_client_cache.lock();
+        if let Some(client) = cache.get(&key) {
+            return Ok(client.clone());
+        }
+        let client = build_client(proxy, KIRO_HTTP_SHORT_TIMEOUT_SECS, self.config.tls_backend)?;
+        if cache.len() >= HTTP_CLIENT_CACHE_MAX_ENTRIES
+            && let Some(evict) = cache.keys().next().cloned()
+        {
+            cache.remove(&evict);
+        }
+        cache.insert(key, client.clone());
+        Ok(client)
+    }
+
+    /// 使用按有效代理复用的控制面 HTTP Client 刷新指定账号的 Token。
+    pub(crate) async fn refresh_with_cached_client(
+        &self,
+        credentials: &KiroCredentials,
+    ) -> anyhow::Result<KiroCredentials> {
+        let proxy = credentials.effective_proxy(self.proxy.as_ref());
+        let client = self.http_client_for(proxy.as_ref())?;
+        refresh_token_with_client(credentials, &self.config, &client).await
+    }
+
+    /// 全局 kiro-cli 请求形态开关的当前值（运行时热切换后的值）
+    pub fn cli_protocol(&self) -> bool {
+        self.cli_protocol.load(Ordering::Relaxed)
+    }
+
+    /// 热切换全局 kiro-cli 请求形态开关
+    pub fn set_cli_protocol(&self, value: bool) {
+        self.cli_protocol.store(value, Ordering::Relaxed);
+    }
+
+    /// 获取每账号 RPM 上限（热切换后的当前值；0 = 不限）
     pub fn max_rpm_per_credential(&self) -> u32 {
         self.max_rpm_per_credential.load(Ordering::Relaxed)
     }
@@ -287,7 +343,7 @@ impl MultiTokenManager {
         &self,
         model: Option<&str>,
         allowed_ids: &[u64],
-    ) -> Option<(u64, KiroCredentials)> {
+    ) -> Option<(u64, KiroCredentials, u64)> {
         let entries = self.entries.lock();
 
         // 过滤可用账号
@@ -342,7 +398,7 @@ impl MultiTokenManager {
                     .collect();
                 let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) as usize;
                 let entry = low_bias[idx % low_bias.len()];
-                Some((entry.id, entry.credentials.clone()))
+                Some((entry.id, entry.credentials.clone(), entry.identity_version))
             }
             _ => {
                 // priority 模式：同优先级内按 rotation_bias 排序后 round-robin
@@ -353,7 +409,11 @@ impl MultiTokenManager {
                     .copied()
                     .collect();
                 if top_tier.len() == 1 {
-                    Some((top_tier[0].id, top_tier[0].credentials.clone()))
+                    Some((
+                        top_tier[0].id,
+                        top_tier[0].credentials.clone(),
+                        top_tier[0].identity_version,
+                    ))
                 } else {
                     let min_bias = top_tier.iter().map(|e| e.rotation_bias).min().unwrap_or(0);
                     let low_bias: Vec<&CredentialEntry> = top_tier
@@ -363,7 +423,7 @@ impl MultiTokenManager {
                         .collect();
                     let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) as usize;
                     let entry = low_bias[idx % low_bias.len()];
-                    Some((entry.id, entry.credentials.clone()))
+                    Some((entry.id, entry.credentials.clone(), entry.identity_version))
                 }
             }
         }
@@ -388,6 +448,11 @@ impl MultiTokenManager {
 
         loop {
             if tried_count >= total {
+                // 统一走 describe_unavailable，确保全局池首次全部触线/耗尽时也能携带
+                // QUOTA_EXHAUSTED_ALL_MARKER 正确映射为 HTTP 402
+                if self.available_count() == 0 {
+                    anyhow::bail!("{}", self.describe_unavailable(model, &[]));
+                }
                 anyhow::bail!(
                     "所有账号均无法获取有效 Token（可用: {}/{}）",
                     self.available_count(),
@@ -395,7 +460,7 @@ impl MultiTokenManager {
                 );
             }
 
-            let (id, credentials) = {
+            let (id, credentials, captured_ver) = {
                 let is_balanced = self.load_balancing_mode.lock().as_str() == "balanced";
 
                 // balanced 模式：每次请求都轮询选择，不固定 current_id
@@ -414,7 +479,7 @@ impl MultiTokenManager {
                                 && self.tier_allows_model(e.id, &e.credentials, model)
                                 && !self.is_known_unsupported(e.id, model)
                         })
-                        .map(|e| (e.id, e.credentials.clone()))
+                        .map(|e| (e.id, e.credentials.clone(), e.identity_version))
                 };
 
                 if let Some(hit) = current_hit {
@@ -459,11 +524,11 @@ impl MultiTokenManager {
                         }
                     }
 
-                    if let Some((new_id, new_creds)) = best {
+                    if let Some((new_id, new_creds, new_ver)) = best {
                         // 更新 current_id
                         let mut current_id = self.current_id.lock();
                         *current_id = new_id;
-                        (new_id, new_creds)
+                        (new_id, new_creds, new_ver)
                     } else {
                         // describe_unavailable 内部会获取 entries 锁，
                         // 因此必须在任何 entries 锁作用域之外调用，否则死锁
@@ -472,9 +537,13 @@ impl MultiTokenManager {
                 }
             };
 
-            // 尝试获取/刷新 Token
-            match self.try_ensure_token(id, &credentials).await {
+            // 尝试获取/刷新 Token（传入同一次加锁捕获的 captured_ver，避免选号后换凭据导致旧 token 绑到新版本）
+            match self.try_ensure_token(id, &credentials, captured_ver).await {
                 Ok(ctx) => {
+                    if !self.ensure_within_reserve(id, ctx.identity_version).await {
+                        tried_count += 1;
+                        continue;
+                    }
                     return Ok(ctx);
                 }
                 Err(e) => {
@@ -524,17 +593,23 @@ impl MultiTokenManager {
                 .copied()
                 .collect();
 
-            let (id, credentials) = {
+            let (id, credentials, captured_ver) = {
                 match self.select_next_credential(model, &effective_ids) {
-                    Some((new_id, new_creds)) => (new_id, new_creds),
+                    Some((new_id, new_creds, new_ver)) => (new_id, new_creds, new_ver),
                     None => {
                         anyhow::bail!("{}", self.describe_unavailable(model, allowed_ids));
                     }
                 }
             };
 
-            match self.try_ensure_token(id, &credentials).await {
-                Ok(ctx) => return Ok(ctx),
+            match self.try_ensure_token(id, &credentials, captured_ver).await {
+                Ok(ctx) => {
+                    if !self.ensure_within_reserve(id, ctx.identity_version).await {
+                        tried_ids.push(id);
+                        continue;
+                    }
+                    return Ok(ctx);
+                }
                 Err(e) => {
                     tracing::warn!("绑定账号 #{} Token 刷新失败，尝试下一个: {}", id, e);
 
@@ -633,7 +708,7 @@ impl MultiTokenManager {
                                 && self.tier_allows_model(e.id, &e.credentials, model)
                                 && !self.is_known_unsupported(e.id, model)
                         })
-                        .map(|e| (e.id, e.credentials.clone()))
+                        .map(|e| (e.id, e.credentials.clone(), e.identity_version))
                 } else {
                     None
                 }
@@ -643,20 +718,25 @@ impl MultiTokenManager {
         };
 
         // 步骤 ③：尝试使用缓存账号
-        if let Some((id, credentials)) = cached {
-            match self.try_ensure_token(id, &credentials).await {
+        if let Some((id, credentials, captured_ver)) = cached {
+            match self.try_ensure_token(id, &credentials, captured_ver).await {
                 Ok(ctx) => {
-                    // 命中成功，续期
-                    self.sticky_hits.fetch_add(1, Ordering::Relaxed);
-                    self.sticky_cache
-                        .lock()
-                        .entry(cid.to_string())
-                        .and_modify(|e| {
-                            e.inserted_at = Instant::now();
-                            // 成功命中说明该账号仍可承载此会话，清零连续限流计数
-                            e.consecutive_throttles = 0;
-                        });
-                    return Ok(ctx);
+                    if !self.ensure_within_reserve(id, ctx.identity_version).await {
+                        self.sticky_cache.lock().remove(cid);
+                        self.sticky_misses.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // 命中成功，续期
+                        self.sticky_hits.fetch_add(1, Ordering::Relaxed);
+                        self.sticky_cache
+                            .lock()
+                            .entry(cid.to_string())
+                            .and_modify(|e| {
+                                e.inserted_at = Instant::now();
+                                // 成功命中说明该账号仍可承载此会话，清零连续限流计数
+                                e.consecutive_throttles = 0;
+                            });
+                        return Ok(ctx);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -803,26 +883,27 @@ impl MultiTokenManager {
     /// # Arguments
     /// * `id` - 账号 ID，用于更新正确的条目
     /// * `credentials` - 账号信息
-    async fn try_ensure_token(
+    pub(crate) async fn try_ensure_token(
         &self,
         id: u64,
         credentials: &KiroCredentials,
+        captured_identity_version: u64,
     ) -> anyhow::Result<CallContext> {
         // 第一次检查（无锁）：快速判断是否需要刷新
         let needs_refresh = is_token_expired(credentials) || is_token_expiring_soon(credentials);
 
-        let creds = if needs_refresh {
+        let (creds, identity_version) = if needs_refresh {
             // 获取刷新锁，确保同一时间只有一个刷新操作
             let _guard = self.refresh_lock.lock().await;
             let _identity_guard = self.credential_identity_lock.lock().await;
 
-            // 第二次检查：获取锁后重新读取账号，因为其他请求可能已经完成刷新
-            let current_creds = {
+            // 第二次检查：获取锁后重新读取账号及身份版本号，因为其他请求可能已经完成刷新
+            let (current_creds, current_ver) = {
                 let entries = self.entries.lock();
                 entries
                     .iter()
                     .find(|e| e.id == id)
-                    .map(|e| e.credentials.clone())
+                    .map(|e| (e.credentials.clone(), e.identity_version))
                     .ok_or_else(|| anyhow::anyhow!("账号 #{} 不存在", id))?
             };
 
@@ -839,18 +920,12 @@ impl MultiTokenManager {
                 };
                 if skip_for_cooldown {
                     tracing::debug!("Token 即将过期但在冷却期内（30s），跳过刷新");
-                    current_creds
+                    (current_creds, current_ver)
                 } else {
                     // 确实需要刷新
-                    let effective_proxy = current_creds.effective_proxy(self.proxy.as_ref());
                     let refresh_started = Instant::now();
-                    let refreshed_creds = match refresh_token(
-                        &current_creds,
-                        &self.config,
-                        effective_proxy.as_ref(),
-                    )
-                    .await
-                    {
+                    let refresh_result = self.refresh_with_cached_client(&current_creds).await;
+                    let refreshed_creds = match refresh_result {
                         Ok(creds) => {
                             tracing::info!(
                                 "[TOKEN-REFRESH] credential={} ok elapsed_ms={} auth_method={} expires_at={}",
@@ -886,15 +961,17 @@ impl MultiTokenManager {
                         tracing::warn!("Token 刷新后持久化失败（不影响本次请求）: {}", e);
                     }
 
-                    committed_creds
+                    (committed_creds, current_ver)
                 }
             } else {
                 // 其他请求已经完成刷新，直接使用新账号
                 tracing::debug!("Token 已被其他请求刷新，跳过刷新");
-                current_creds
+                (current_creds, current_ver)
             }
         } else {
-            credentials.clone()
+            // 直接沿用选号同一次加锁时捕获的 captured_identity_version，
+            // 绝不再二次加锁读取新版本，避免旧 token 被绑定到已更换的新身份
+            (credentials.clone(), captured_identity_version)
         };
 
         let token = creds
@@ -904,6 +981,7 @@ impl MultiTokenManager {
 
         Ok(CallContext {
             id,
+            identity_version,
             credentials: creds,
             token,
         })

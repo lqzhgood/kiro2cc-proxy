@@ -200,13 +200,6 @@ pub struct Config {
     #[serde(default)]
     pub forward_suggestion_mode: bool,
 
-    /// 请求头对齐 Kiro IDE 1.4.121 身份：api/kiroruntime UA 与 KAS 后缀、client-attribution、
-    /// x-amzn-kiro-attempt、IdC 的 TokenType=SSO_OIDC，并让同一请求的重试共用 invocation-id、
-    /// attempt 按账号计数（不超过 max=3）。MCP（WebSearch）请求头不受影响。
-    /// 默认 false；用于排查按客户端身份限流的 429，实验性，重启生效。
-    #[serde(default)]
-    pub ide_identity: bool,
-
     /// 思考内容文本化展示（仅 Claude Code 客户端）
     ///
     /// Claude Code 默认隐藏/折叠 thinking，长推理期间界面像卡住。开启后，出站 SSE 的
@@ -265,6 +258,15 @@ pub struct Config {
     /// 默认 false：不落盘。定位问题后应及时关闭。
     #[serde(default)]
     pub dump_kiro_body: bool,
+
+    /// 全局 kiro-cli 请求形态开关（issue #74）
+    ///
+    /// true（默认）时所有账号的对话请求改用 kiro-cli 形态：`POST /` + `x-amz-target`、
+    /// `application/x-amz-json-1.0`、aws-sdk-rust UA；请求体 origin 改为 `KIRO_CLI`，
+    /// 并去掉 history 中的 `modelId`（保留 `agentContinuationId`，维持缓存稳定）。MCP 请求不受影响。
+    /// 设置页可运行时热切换。
+    #[serde(default = "default_true")]
+    pub cli_protocol: bool,
 
     /// 日志文件路径（可选）
     ///
@@ -371,13 +373,13 @@ impl Default for Config {
             models_official_aliases: false,
             output_tokens_include_thinking: false,
             forward_suggestion_mode: false,
-            ide_identity: false,
             thinking_as_text: true,
             thinking_collapse: default_true(),
             show_session_credits: false,
             credential_keep_alive_hours: default_credential_keep_alive_hours(),
             write_chunking_max_lines: default_write_chunking_max_lines(),
             dump_kiro_body: false,
+            cli_protocol: default_true(),
             log_file: None,
             debug_logs: false,
             config_path: None,
@@ -687,15 +689,15 @@ mod tests {
     }
 
     #[test]
-    fn test_ide_identity_default_false() {
+    fn test_cli_protocol_default_true() {
         let config: Config = serde_json::from_str("{}").unwrap();
-        assert!(!config.ide_identity);
+        assert!(config.cli_protocol);
     }
 
     #[test]
-    fn test_ide_identity_deserialize_explicit() {
-        let config: Config = serde_json::from_str(r#"{"ideIdentity": true}"#).unwrap();
-        assert!(config.ide_identity);
+    fn test_cli_protocol_deserialize_explicit_false() {
+        let config: Config = serde_json::from_str(r#"{"cliProtocol": false}"#).unwrap();
+        assert!(!config.cli_protocol);
     }
 
     #[test]

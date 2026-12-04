@@ -8,7 +8,7 @@ pub(crate) mod tests {
         kiro_ide_user_agents, pick_profile_arn, send_list_profiles, sha256_hex,
         should_try_next_region, validate_refresh_token, with_kiro_ide_headers,
     };
-    use super::super::super::types::MultiTokenManager;
+    use super::super::super::types::{HTTP_CLIENT_CACHE_MAX_ENTRIES, MultiTokenManager};
     use crate::kiro::token_manager::tests::ext_idp::tests::spawn_single_response_server;
 
     use crate::kiro::model::credentials::KiroCredentials;
@@ -842,5 +842,63 @@ pub(crate) mod tests {
                 ..Default::default()
             });
         assert_eq!(names, vec!["clientSecret", "nickname"]);
+    }
+
+    #[test]
+    fn test_http_client_for_reuses_cached_client_per_proxy() {
+        let manager = MultiTokenManager::new(
+            crate::model::config::Config::default(),
+            vec![],
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let _c1 = manager.http_client_for(None).unwrap();
+        assert_eq!(manager.http_client_cache.lock().len(), 1);
+
+        // 相同代理（无代理）命中缓存，不新增条目
+        let _c2 = manager.http_client_for(None).unwrap();
+        assert_eq!(manager.http_client_cache.lock().len(), 1);
+
+        // 不同代理各自缓存，互不干扰
+        let proxy_a = crate::http_client::ProxyConfig::new("http://127.0.0.1:10089");
+        let _c3 = manager.http_client_for(Some(&proxy_a)).unwrap();
+        assert_eq!(manager.http_client_cache.lock().len(), 2);
+
+        let _c4 = manager.http_client_for(Some(&proxy_a)).unwrap();
+        assert_eq!(manager.http_client_cache.lock().len(), 2);
+    }
+
+    #[test]
+    fn test_http_client_for_evicts_single_entry_at_capacity() {
+        let manager = MultiTokenManager::new(
+            crate::model::config::Config::default(),
+            vec![],
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // 超过上限时仅淘汰单条，保留其余热点 Client（而非全量 clear）
+        for i in 0..(HTTP_CLIENT_CACHE_MAX_ENTRIES + 2) {
+            let proxy =
+                crate::http_client::ProxyConfig::new(format!("http://127.0.0.1:{}", 20000 + i));
+            manager.http_client_for(Some(&proxy)).unwrap();
+        }
+        assert_eq!(
+            manager.http_client_cache.lock().len(),
+            HTTP_CLIENT_CACHE_MAX_ENTRIES
+        );
+
+        // 满载时构建非法代理失败，不应误删已有缓存条目
+        let invalid_proxy = crate::http_client::ProxyConfig::new("://invalid-proxy-url");
+        assert!(manager.http_client_for(Some(&invalid_proxy)).is_err());
+        assert_eq!(
+            manager.http_client_cache.lock().len(),
+            HTTP_CLIENT_CACHE_MAX_ENTRIES
+        );
     }
 }

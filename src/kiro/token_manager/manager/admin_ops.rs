@@ -5,7 +5,7 @@ use super::super::entry::{CredentialEntry, DisabledReason};
 use super::super::refresh::{
     UsageLimitsUnsupportedError, get_usage_limits, get_usage_limits_without_profile_arn,
     is_token_expired, is_token_expiring_soon, is_transient_usage_limits_error,
-    list_available_models, list_available_profiles, pick_profile_arn, refresh_token, sha256_hex,
+    list_available_models, list_available_profiles, pick_profile_arn, sha256_hex,
     validate_refresh_token,
 };
 use super::super::types::{
@@ -49,13 +49,8 @@ impl MultiTokenManager {
     pub async fn list_available_models(&self) -> anyhow::Result<AvailableModelsResponse> {
         let ctx = self.acquire_context(None).await?;
         let effective_proxy = ctx.credentials.effective_proxy(self.proxy.as_ref());
-        list_available_models(
-            &ctx.credentials,
-            &self.config,
-            &ctx.token,
-            effective_proxy.as_ref(),
-        )
-        .await
+        let client = self.http_client_for(effective_proxy.as_ref())?;
+        list_available_models(&ctx.credentials, &self.config, &ctx.token, &client).await
     }
 
     /// 获取指定账号支持的模型列表（含官方费率倍率）
@@ -68,7 +63,8 @@ impl MultiTokenManager {
     ) -> anyhow::Result<AvailableModelsResponse> {
         let (credentials, token) = self.acquire_token_for_id(id).await?;
         let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
-        list_available_models(&credentials, &self.config, &token, effective_proxy.as_ref()).await
+        let client = self.http_client_for(effective_proxy.as_ref())?;
+        list_available_models(&credentials, &self.config, &token, &client).await
     }
 
     // ========================================================================
@@ -114,6 +110,8 @@ impl MultiTokenManager {
                     throttle_count: e.throttle_count,
                     disabled_reason: e.disabled_reason,
                     thinking_adaptive: e.credentials.thinking_adaptive,
+                    reserve_percent: e.credentials.reserve_percent,
+                    reserve_credits: e.credentials.reserve_credits,
                     created_at: e.credentials.created_at.clone(),
                 })
                 .collect(),
@@ -187,6 +185,8 @@ impl MultiTokenManager {
             proxy_password,
             provider,
             thinking_adaptive,
+            reserve_percent,
+            reserve_credits,
         } = update;
         [
             ("refreshToken", refresh_token.is_some()),
@@ -204,6 +204,8 @@ impl MultiTokenManager {
             ("proxyPassword", proxy_password.is_some()),
             ("provider", provider.is_some()),
             ("thinkingAdaptive", thinking_adaptive.is_some()),
+            ("reservePercent", reserve_percent.is_some()),
+            ("reserveCredits", reserve_credits.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, present)| present.then_some(name))
@@ -340,22 +342,36 @@ impl MultiTokenManager {
             self.ensure_subscription_before_enable(id).await?;
         }
 
+        if !disabled {
+            // 手动启用前校验保留底线：若当前已知余额仍处于底线以下，拒绝启用并给出明确原因，
+            // 避免返回成功后再被首次调度静默停用
+            if let Some((remaining, floor)) = self.reserve_block_info(id) {
+                anyhow::bail!(
+                    "账号 #{} 当前剩余额度 ({:.2}) 低于保留底线 ({:.2})，请先调低或清除保留规则后再启用",
+                    id,
+                    remaining,
+                    floor
+                );
+            }
+        }
+
         {
             let mut entries = self.entries.lock();
             let entry = entries
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("账号不存在: {}", id))?;
-            entry.disabled = disabled;
             if !disabled {
-                // 启用时重置失败计数
+                // 启用时重置失败计数与额度禁用元数据
+                entry.clear_quota_disable();
                 entry.failure_count = 0;
                 entry.refresh_failure_count = 0;
-                entry.disabled_reason = None;
-                entry.quota_exhausted_at = None;
             } else {
+                entry.disabled = true;
                 entry.disabled_reason = Some(DisabledReason::Manual);
                 entry.quota_exhausted_at = None;
+                entry.quota_reset_at = None;
+                entry.quota_reserve_fingerprint = None;
             }
         }
         // 持久化更改（stats 承载自动禁用原因，必须同步落盘避免重启后复活）
@@ -389,6 +405,15 @@ impl MultiTokenManager {
         let _operation_guard = self.credential_admin_lock.lock().await;
         self.ensure_subscription_before_enable(id).await?;
 
+        if let Some((remaining, floor)) = self.reserve_block_info(id) {
+            anyhow::bail!(
+                "账号 #{} 当前剩余额度 ({:.2}) 低于保留底线 ({:.2})，请先调低或清除保留规则后再启用",
+                id,
+                remaining,
+                floor
+            );
+        }
+
         {
             let mut entries = self.entries.lock();
             let entry = entries
@@ -397,9 +422,7 @@ impl MultiTokenManager {
                 .ok_or_else(|| anyhow::anyhow!("账号不存在: {}", id))?;
             entry.failure_count = 0;
             entry.refresh_failure_count = 0;
-            entry.disabled = false;
-            entry.disabled_reason = None;
-            entry.quota_exhausted_at = None;
+            entry.clear_quota_disable();
         }
         // 持久化更改（stats 承载自动禁用原因，必须同步落盘避免重启后复活）
         self.persist_credentials()?;
@@ -454,10 +477,7 @@ impl MultiTokenManager {
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("冷却期内无 access_token"))?
                 } else {
-                    let effective_proxy = current_creds.effective_proxy(self.proxy.as_ref());
-                    let refreshed_creds =
-                        refresh_token(&current_creds, &self.config, effective_proxy.as_ref())
-                            .await?;
+                    let refreshed_creds = self.refresh_with_cached_client(&current_creds).await?;
                     let committed_creds = self.commit_refreshed_credentials_if_identity_matches(
                         id,
                         &current_creds,
@@ -495,31 +515,67 @@ impl MultiTokenManager {
         Ok((credentials, token))
     }
 
-    /// 获取指定账号的使用额度（Admin API）
+    /// 获取指定账号的使用额度（Admin API 与调度共享按账号粒度的 singleflight 串行锁）
     pub async fn get_usage_limits_for(&self, id: u64) -> anyhow::Result<UsageLimitsResponse> {
+        let lock = self.balance_refresh_lock_for(id);
+        let _refresh_guard = lock.lock().await;
+        self.get_usage_limits_for_locked(id).await
+    }
+
+    /// 已持有 `balance_refresh_lock_for(id)` 时执行的实际余额查询与快照回写
+    pub(crate) async fn get_usage_limits_for_locked(
+        &self,
+        id: u64,
+    ) -> anyhow::Result<UsageLimitsResponse> {
+        // 发起上游查询前记录当前身份版本、本地累计扣减基线与快照序号，
+        // 用于响应返回时防旧身份污染、防乱序覆盖、并保留查询在途期间的并发扣减
+        let (started_identity_ver, started_delta, started_seq) = {
+            let entries = self.entries.lock();
+            let ver = entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.identity_version)
+                .ok_or_else(|| anyhow::anyhow!("账号不存在: {}", id))?;
+            let snapshots = self.balance_snapshots.lock();
+            let (delta, seq) = snapshots
+                .get(&id)
+                .filter(|s| s.identity_version == ver)
+                .map(|s| (s.local_delta_credits, s.snapshot_seq))
+                .unwrap_or((0.0, 0));
+            (ver, delta, seq)
+        };
+
         let (mut credentials, token) = self.acquire_token_for_id(id).await?;
 
         let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
-        let usage_limits =
-            match get_usage_limits(&credentials, &self.config, &token, effective_proxy.as_ref())
-                .await
+        let client = self.http_client_for(effective_proxy.as_ref())?;
+        let usage_limits = match get_usage_limits(&credentials, &self.config, &token, &client).await
+        {
+            Ok(usage) => usage,
+            // idc 账号没有真实 profileArn 时的自愈（issue #43）。
+            // BuilderId 个人账号的“不支持额度查询”不是该问题，不触发。
+            // 429 限流 / 5xx / 网络错误与 profileArn 无关，直接返回，避免自愈链路
+            //（ListAvailableProfiles → 重试 → 不带 ARN 重试）在故障期间放大请求。
+            Err(e)
+                if e.downcast_ref::<UsageLimitsUnsupportedError>().is_none()
+                    && credentials.is_idc()
+                    && credentials.has_no_real_profile_arn()
+                    && !is_transient_usage_limits_error(&e) =>
             {
-                Ok(usage) => usage,
-                // idc 账号没有真实 profileArn 时的自愈（issue #43）。
-                // BuilderId 个人账号的“不支持额度查询”不是该问题，不触发。
-                // 429 限流 / 5xx / 网络错误与 profileArn 无关，直接返回，避免自愈链路
-                //（ListAvailableProfiles → 重试 → 不带 ARN 重试）在故障期间放大请求。
-                Err(e)
-                    if e.downcast_ref::<UsageLimitsUnsupportedError>().is_none()
-                        && credentials.is_idc()
-                        && credentials.has_no_real_profile_arn()
-                        && !is_transient_usage_limits_error(&e) =>
-                {
-                    self.heal_and_retry_usage_limits(id, &mut credentials, &token, e)
-                        .await?
+                self.heal_and_retry_usage_limits(id, &mut credentials, &token, e)
+                    .await?
+            }
+            Err(e) => {
+                if e.downcast_ref::<UsageLimitsUnsupportedError>().is_some() {
+                    self.mark_balance_unsupported_for_identity(
+                        id,
+                        started_identity_ver,
+                        started_seq,
+                    );
                 }
-                Err(e) => return Err(e),
-            };
+                return Err(e);
+            }
+        };
 
         // 仅允许查询期间身份未变化的结果回写，防止旧凭据恢复过期订阅等级
         let subscription_title = usage_limits.resolved_subscription_title();
@@ -532,6 +588,15 @@ impl MultiTokenManager {
         if changed && let Err(e) = self.persist_credentials() {
             tracing::warn!("订阅等级更新后持久化失败（不影响本次请求）: {}", e);
         }
+
+        // 在身份校验之后，带版本号与并发对账基线更新余额快照并评估保留保护
+        self.update_balance_snapshot_for_identity(
+            id,
+            started_identity_ver,
+            started_delta,
+            started_seq,
+            &usage_limits,
+        );
 
         Ok(usage_limits)
     }
@@ -564,7 +629,8 @@ impl MultiTokenManager {
         credentials.profile_arn = Some(arn);
 
         let proxy = credentials.effective_proxy(self.proxy.as_ref());
-        match get_usage_limits(credentials, &self.config, token, proxy.as_ref()).await {
+        let client = self.http_client_for(proxy.as_ref())?;
+        match get_usage_limits(credentials, &self.config, token, &client).await {
             Ok(usage) => Ok(usage),
             Err(e) => {
                 tracing::warn!("带真实 profileArn 的额度查询仍失败: {}", e);
@@ -610,8 +676,8 @@ impl MultiTokenManager {
         original: anyhow::Error,
     ) -> anyhow::Result<UsageLimitsResponse> {
         let proxy = credentials.effective_proxy(self.proxy.as_ref());
-        match get_usage_limits_without_profile_arn(credentials, &self.config, token, proxy.as_ref())
-            .await
+        let client = self.http_client_for(proxy.as_ref())?;
+        match get_usage_limits_without_profile_arn(credentials, &self.config, token, &client).await
         {
             Ok(usage) => {
                 tracing::info!("不带 profileArn 的额度查询成功");
@@ -647,8 +713,15 @@ impl MultiTokenManager {
 
         let region = credentials.effective_api_region(&self.config);
         let proxy = credentials.effective_proxy(self.proxy.as_ref());
+        let client = match self.http_client_for(proxy.as_ref()) {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::warn!("构建控制面 HTTP Client 失败，跳过 profileArn 发现: {}", e);
+                return None;
+            }
+        };
         for t in tokens {
-            match list_available_profiles(credentials, &self.config, t, proxy.as_ref()).await {
+            match list_available_profiles(credentials, &self.config, t, &client).await {
                 Ok(arns) => {
                     if let Some(arn) = pick_profile_arn(&arns, region) {
                         tracing::info!("已通过 ListAvailableProfiles 发现 profileArn");
@@ -726,9 +799,7 @@ impl MultiTokenManager {
         }
 
         // 3. 尝试刷新 Token 验证账号有效性
-        let effective_proxy = new_cred.effective_proxy(self.proxy.as_ref());
-        let mut validated_cred =
-            refresh_token(&new_cred, &self.config, effective_proxy.as_ref()).await?;
+        let mut validated_cred = self.refresh_with_cached_client(&new_cred).await?;
 
         // 4. 分配新 ID
         //
@@ -758,6 +829,8 @@ impl MultiTokenManager {
         validated_cred.proxy_url = new_cred.proxy_url;
         validated_cred.proxy_username = new_cred.proxy_username;
         validated_cred.proxy_password = new_cred.proxy_password;
+        validated_cred.reserve_percent = new_cred.reserve_percent;
+        validated_cred.reserve_credits = new_cred.reserve_credits;
         // 添加时间：本函数是账号入库的唯一入口，在此统一写入
         validated_cred.created_at = Some(chrono::Utc::now().to_rfc3339());
 
@@ -799,6 +872,9 @@ impl MultiTokenManager {
                 last_refreshed_at: None,
                 rotation_bias: 0,
                 quota_exhausted_at: None,
+                quota_reset_at: None,
+                quota_reserve_fingerprint: None,
+                identity_version: 0,
             });
         }
 
@@ -860,13 +936,13 @@ impl MultiTokenManager {
         };
         // refreshToken / clientId / IdC 的 clientSecret 变更，需要先试刷新验证，失败则不写入
         let needs_revalidation = Self::update_requires_revalidation(&update, &temp_cred);
+        let identity_changed = Self::update_changes_subscription_identity(&update);
+        let mut need_save_stats_for_identity = false;
 
         if needs_revalidation {
-            let effective_proxy = temp_cred.effective_proxy(self.proxy.as_ref());
-            let validated =
-                refresh_token(&temp_cred, &self.config, effective_proxy.as_ref()).await?;
+            let validated = self.refresh_with_cached_client(&temp_cred).await?;
 
-            // 更新账号（保留验证后的 access_token 和 expires_at）
+            // 更新账号（在同一临界区内原子提交凭据变更、身份版本递增与旧快照清理）
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                 entry.credentials.access_token = validated.access_token;
@@ -881,19 +957,40 @@ impl MultiTokenManager {
                 Self::apply_update_fields(&mut entry.credentials, &update);
                 // 重置失败计数
                 entry.failure_count = 0;
+                if identity_changed {
+                    need_save_stats_for_identity = Self::bump_identity_version_in_lock(
+                        entry,
+                        &mut self.balance_snapshots.lock(),
+                    );
+                }
             }
         } else {
-            // 不涉及需验证的凭据字段，直接更新配置字段
+            // 不涉及需验证的凭据字段，直接在同一临界区内原子提交配置字段与身份版本变更
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                 Self::apply_update_fields(&mut entry.credentials, &update);
+                if identity_changed {
+                    need_save_stats_for_identity = Self::bump_identity_version_in_lock(
+                        entry,
+                        &mut self.balance_snapshots.lock(),
+                    );
+                }
             }
+        }
+
+        if need_save_stats_for_identity {
+            self.save_stats();
         }
 
         // 账号配置（如 profileArn、refreshToken）可能改变其模型权限，旧探测结果作废
         self.invalidate_model_support(id);
 
         self.persist_credentials()?;
+
+        // 若本次修改了保留底线字段，立即基于缓存快照重新评估（调低/清除可立即恢复，收紧可立即停用）
+        if update.reserve_percent.is_some() || update.reserve_credits.is_some() {
+            self.evaluate_reserve_for(id);
+        }
         // 只记录字段名不记录值：clientSecret / refreshToken / proxyPassword 等是敏感信息，
         // 事后排查「是否有人改过这些字段」时靠这行日志
         tracing::info!(
@@ -1006,6 +1103,12 @@ impl MultiTokenManager {
         if let Some(ta) = update.thinking_adaptive {
             cred.thinking_adaptive = ta;
         }
+        if let Some(rp) = update.reserve_percent {
+            cred.reserve_percent = rp;
+        }
+        if let Some(rc) = update.reserve_credits {
+            cred.reserve_credits = rc;
+        }
         if identity_updated {
             cred.subscription_title = None;
         }
@@ -1047,6 +1150,8 @@ impl MultiTokenManager {
         }
 
         self.invalidate_model_support(id);
+        self.balance_snapshots.lock().remove(&id);
+        self.balance_refresh_locks.lock().remove(&id);
 
         // 持久化更改
         self.persist_credentials()?;

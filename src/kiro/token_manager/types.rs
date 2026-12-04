@@ -3,11 +3,13 @@ use super::entry::{CredentialEntry, DisabledReason, HealthStatus};
 use crate::http_client::ProxyConfig;
 use crate::kiro::model::credentials::KiroCredentials;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::model::config::Config;
+use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -79,6 +81,12 @@ pub struct CredentialEntrySnapshot {
     pub disabled_reason: Option<DisabledReason>,
     /// 账号级 thinking adaptive 注入开关
     pub thinking_adaptive: bool,
+    /// 账号级按套餐百分比保留底线
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_percent: Option<f64>,
+    /// 账号级按固定 credits 保留底线
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_credits: Option<f64>,
     /// 账号添加时间（RFC3339 格式，前端展示「添加日期」）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
@@ -141,13 +149,64 @@ pub struct MultiTokenManager {
     /// 每账号 RPM 上限（运行时可经 Admin API 热切换；0 = 不限）。
     /// 独立于 config 持久化值，避免为热切换引入 Config 内部可变性
     pub(crate) max_rpm_per_credential: AtomicU32,
+    /// 全局 kiro-cli 请求形态开关（运行时可经 Admin API 热切换）
+    pub(crate) cli_protocol: AtomicBool,
     /// 每账号实际可用模型缓存（账号 ID → 上游 ListAvailableModels 结果），
     /// 用于按模型路由；仅在内存中，重启后按需重新探测。
     /// 锁序：可在持有 `entries` 时获取，但它是叶子锁，持有期间不得再获取其它锁
     pub(crate) model_support: Mutex<HashMap<u64, ModelSupport>>,
     /// 串行化模型可用性探测，避免并发请求对同一批账号重复探测
     pub(crate) model_support_refresh_lock: TokioMutex<()>,
+    /// 控制面 HTTP Client 缓存：key = effective proxy config，value = reqwest::Client
+    ///
+    /// 供 token 刷新 / getUsageLimits / ListAvailableModels / ListAvailableProfiles 复用连接池，
+    /// 避免每次调用新建并立即 drop Client 导致 HTTP/2 立即发送 GoAway(NO_ERROR) 拆链及反复 TLS 握手。
+    pub(crate) http_client_cache: Mutex<HashMap<Option<ProxyConfig>, reqwest::Client>>,
+    /// 每账号余额基准快照 + 本地 metering 增量扣减缓存（仅内存中，用于账号级保留额度保护）。
+    /// 锁序：叶子锁，持有期间不得再获取其它锁
+    pub(crate) balance_snapshots: Mutex<HashMap<u64, AccountBalanceSnapshot>>,
+    /// 按账号粒度的余额刷新异步锁（合并同一账号的并发上游余额校准查询）
+    pub(crate) balance_refresh_locks: Mutex<HashMap<u64, Arc<TokioMutex<()>>>>,
+    /// 全局单调递增快照序号（防止乱序返回的旧余额响应覆盖新快照）
+    pub(crate) balance_snapshot_seq: AtomicU64,
 }
+
+/// 账号余额基准状态（显式区分已知基准、明确不支持与未知状态）
+#[derive(Debug, Clone)]
+pub(crate) enum BalanceSnapshotState {
+    /// 已有上游有效余额基准（usageBreakdownList 非空）
+    Known {
+        usage_limit: f64,
+        current_usage: f64,
+        next_reset_at: Option<f64>,
+    },
+    /// 上游明确返回不支持 getUsageLimits（如部分 BuilderId 个人账号）
+    Unsupported,
+    /// 尚无有效上游基准（冷启动查询失败或仅收到本地扣减待对账）
+    Unknown,
+}
+
+/// 单个账号的余额基准快照（上游 getUsageLimits + 本地 metering 增量扣减）
+#[derive(Debug, Clone)]
+pub(crate) struct AccountBalanceSnapshot {
+    /// 绑定的凭据身份版本（与 `CredentialEntry::identity_version` 对齐）
+    pub(crate) identity_version: u64,
+    /// 基准状态
+    pub(crate) state: BalanceSnapshotState,
+    /// 上次与上游成功同步的时间（单调时钟，用于 TTL 计算；Unknown 时为 None）
+    pub(crate) synced_at: Option<Instant>,
+    /// 上次与上游成功同步的 UTC 墙钟时间（用于在缺失 nextDateReset 时判定跨 UTC 自然月）
+    pub(crate) synced_utc: Option<DateTime<Utc>>,
+    /// 上次上游查询瞬态失败的时间（用于退避，避免持续失败时每个请求都打上游）
+    pub(crate) last_failed_at: Option<Instant>,
+    /// 自上次上游同步以来，本代理通过 meteringEvent 观察到的累计消耗 credits
+    pub(crate) local_delta_credits: f64,
+    /// 快照单调序号（防止乱序旧响应覆盖新快照）
+    pub(crate) snapshot_seq: u64,
+}
+
+/// 控制面 HTTP Client 缓存条目上限（防止动态修改账号代理后无限增长）
+pub(crate) const HTTP_CLIENT_CACHE_MAX_ENTRIES: usize = 64;
 
 /// 单个账号的模型可用性探测结果
 pub(crate) struct ModelSupport {
@@ -215,6 +274,8 @@ pub(crate) struct StickyCacheEntry {
 pub struct CallContext {
     /// 账号 ID（用于 report_success/report_failure）
     pub id: u64,
+    /// 选中该凭据瞬间的身份版本号（随响应一路透传到每轮 metering 结算，防止在途换凭据串账）
+    pub identity_version: u64,
     /// 账号信息（用于构建请求头）
     pub credentials: KiroCredentials,
     /// 访问 Token

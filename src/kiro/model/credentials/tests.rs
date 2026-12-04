@@ -344,6 +344,8 @@ mod tests {
             disabled: false,
             endpoint: None,
             thinking_adaptive: false,
+            reserve_percent: None,
+            reserve_credits: None,
             created_at: None,
         };
 
@@ -470,6 +472,8 @@ mod tests {
             disabled: false,
             endpoint: None,
             thinking_adaptive: false,
+            reserve_percent: None,
+            reserve_credits: None,
             created_at: None,
         };
 
@@ -508,6 +512,8 @@ mod tests {
             disabled: false,
             endpoint: None,
             thinking_adaptive: false,
+            reserve_percent: None,
+            reserve_credits: None,
             created_at: None,
         };
 
@@ -628,6 +634,8 @@ mod tests {
             disabled: false,
             endpoint: None,
             thinking_adaptive: false,
+            reserve_percent: None,
+            reserve_credits: None,
             created_at: None,
         };
 
@@ -715,6 +723,16 @@ mod tests {
         assert!(json.contains("thinkingAdaptive"));
         let parsed = KiroCredentials::from_json(&json).unwrap();
         assert!(parsed.thinking_adaptive);
+    }
+
+    // ============ 旧版账号级 cliProtocol 字段兼容测试 ============
+
+    #[test]
+    fn test_legacy_account_cli_protocol_is_ignored_and_dropped() {
+        // 旧 credentials.json 可能残留账号级 cliProtocol：应忽略且不再写回
+        let creds =
+            KiroCredentials::from_json(r#"{"refreshToken": "test", "cliProtocol": true}"#).unwrap();
+        assert!(!creds.to_pretty_json().unwrap().contains("cliProtocol"));
     }
 
     // ============ created_at 字段测试 ============

@@ -10,7 +10,7 @@
 
 ![Admin 管理面板](docs/assets/admin-panel.png)
 
-> **✅ 支持模型**：Claude Sonnet 5.5 · Claude Sonnet 5 · Claude Sonnet 4.5 · Claude Sonnet 4.6 · Claude Opus 5.5 · Claude Opus 5 · Claude Opus 4.5 · Claude Opus 4.6 · Claude Opus 4.7 · Claude Opus 4.8 · Claude Haiku 5.5 · Claude Haiku 4.5 · Claude Fable 5.2 · Claude Fable 5.1 · DeepSeek 3.2 · GLM-5 · MiniMax M2.1 · MiniMax M2.5 · Qwen3-Coder-Next · Kimi K3 · Grok 4.7 · GPT-5.6 Sol · GPT-5.6 Terra · GPT-5.6 Luna · GPT 6.2 Astra · GPT 6 Luna
+> **✅ 支持模型**：Claude Sonnet 5.5 · Claude Sonnet 5 · Claude Sonnet 4.5 · Claude Sonnet 4.6 · Claude Opus 5.5 · Claude Opus 5 · Claude Opus 4.5 · Claude Opus 4.6 · Claude Opus 4.7 · Claude Opus 4.8 · Claude Haiku 5.5 · Claude Haiku 4.5 · Claude Fable 5.2 · Claude Fable 5.1 · DeepSeek 3.2 · GLM-5 · MiniMax M2.1 · MiniMax M2.5 · Qwen3-Coder-Next · Kimi K3 · Grok 4.7 · Amazon Ergo · GPT-5.6 Sol · GPT-5.6 Terra · GPT-5.6 Luna · GPT 6.2 Astra · GPT 6 Luna
 
 ### 📖 快速导航
 
@@ -668,6 +668,18 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 
 **回滚指引**：若某端点异常，修改 `endpoint` 字段移除该端点，重启即可（**无需**重发版本）。
 
+### kiro-cli 请求形态（issue #74）
+
+全局 `cliProtocol` 配置（默认 `true`）。开启时，所有账号的对话请求都改用 kiro-cli 形态：`POST https://{端点}/` 并带 `x-amz-target: AmazonCodeWhispererStreamingService.GenerateAssistantResponse`，`Content-Type: application/x-amz-json-1.0`，User-Agent 为 aws-sdk-rust（`app/AmazonQ-For-CLI`）；请求体 `origin` 改为 `KIRO_CLI`，去掉 history 中的 `modelId`，`agentContinuationId` 保留以免影响上游缓存。端点轮询不变，MCP（WebSearch）请求不受影响。
+
+用于规避「同一账号用 kiro-cli 正常、经代理持续 429」的情况；若上游行为异常，可在设置页关闭以恢复 IDE 请求形态。`md/appVersion` 与 `api/codewhispererstreaming` 版本取自 kiro-cli 2.37.1，aws-sdk-rust / rustc 版本未核对；kiro-cli 升级后若上游返回 `UnsupportedClientVersionException`，需同步更新 `src/kiro/provider/headers.rs` 中的 `CLI_APP_VERSION`。请求头 `x-amzn-codewhisperer-optout` 两种形态都保持 `true`。Admin 设置页可即时热切换（仅影响之后的新请求），也可写入 `config.json` 后重启：
+
+```json
+{ "cliProtocol": false }
+```
+
+> 旧版本写在 `credentials.json` 里的账号级 `cliProtocol` 已不再生效，会被忽略。
+
 ---
 
 ## ⚙️ 配置详解
@@ -689,7 +701,7 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | `loadBalancingMode` | 否 | `priority` | `priority`（按优先级）或 `balanced`（轮询） |
 | `maxRpmPerCredential` | 否 | `0` | 单个账号每分钟最大请求数；`0` 表示不限。设置页保存后立即热生效并写入 `config.json` |
 | `forwardSuggestionMode` | 否 | `false` | Suggestion Mode 输入建议请求放行开关。`false`（默认）时服务端拦截 Claude Code 每轮对话后自动发起的全量上下文预测请求并返回空响应，不产生 Token 消耗；`true` 时正常转发上游，以展示输入建议，但每轮会额外产生一次全量上下文计费请求。可用环境变量 `FORWARD_SUGGESTION_MODE` 覆盖 |
-| `ideIdentity` | 否 | `false` | 实验性。请求头对齐 Kiro IDE 1.4.121：`api/kiroruntime` UA 与 KAS 后缀、`x-amzn-kiro-client-attribution`、`x-amzn-kiro-attempt`、Builder ID / IdC 账号的 `TokenType: SSO_OIDC`，并让同一请求的重试共用 `amz-sdk-invocation-id`、尝试序号按账��计数（不超过 `max=3`）；MCP（WebSearch）请求头不受影响。仅用于排查账号被按客户端身份限流的 429；修改后需重启生效 |
+| `cliProtocol` | 否 | `true` | 全局 kiro-cli 请求形态开关。`true`（默认）时所有账号的对话请求按 kiro-cli 形态发送（`POST /` + `x-amz-target`、aws-sdk-rust UA、`origin` 为 `KIRO_CLI`、history 去掉 `modelId`）；`false` 恢复 IDE 请求形态。MCP（WebSearch）请求不受影响。设置页可热切换 |
 | `clientTokenPassthrough` | 否 | `true` | 客户端 token 直通：`true`（默认）时返回给客户端的 `usage` 字段 1:1 上报真实值；`false` 时按 `0.6657` 系数缩放展示。适用于按返回用量统计上下文占用的第三方客户端。注意：`true` 时 Claude Code 的 auto-compact 在真实上下文约 164K 时触发（`false` 时约 246K），需维持既有触发时机的用户请显式设为 `false`。可用环境变量 `CLIENT_TOKEN_PASSTHROUGH` 覆盖 |
 | `promptCacheAccounting` | 否 | `false` | 按 Anthropic `cache_control` 断点规则模拟缓存记账：`true` 时 `cache_read` / `cache_creation`（含 5m/1h 拆分）按请求中的断点、20 block 回看窗口与 TTL 计算，取代"除最后一条消息外全部计为缓存读、写入恒为 0"的前缀估算；不带 `cache_control` 的请求全部计为普通输入（OpenAI 兼容端点按自动前缀缓存计算）。缓存按 API Key 隔离（类似官方的 workspace 级隔离），模型按映射后的 Kiro 模型 ID 区分；缓存表落盘到配置目录 `prompt_cache.json`，重启后恢复。**这是本地模拟：只让下游账单的拆分口径贴近官方，不反映 Kiro 侧真实缓存命中与真实成本（真实成本以 credits 为准）。**适用于下游按 usage 计费的网关。可用环境变量 `PROMPT_CACHE_ACCOUNTING` 覆盖 |
 | `promptCacheMinTokens` | 否 | `0` | 断点记账最小可缓存长度的全局覆盖（token）。`0`（默认）按模型取 Anthropic 官方值：Opus 5.5 / Opus 5 / Sonnet 5.5 / Haiku 5.5 等为 512，Opus 4.7 为 2048，Opus 4.6 / Opus 4.5 / Haiku 4.5 为 4096，其余为 1024；`> 0` 时对所有模型统一使用该值。可用环境变量 `PROMPT_CACHE_MIN_TOKENS` 覆盖 |
@@ -731,6 +743,7 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 |------|-------------------|--------------|
 | Suggestion Mode 输入建议 | `forwardSuggestionMode` | 立即热生效 |
 | 客户端 token 直通 | `clientTokenPassthrough` | 立即热生效 |
+| kiro-cli 请求形态 | `cliProtocol` | 立即热生效，仅影响之后的新请求 |
 | 思考内容文本化展示 | `thinkingAsText` | 立即热生效，仅影响之后的新请求 |
 | 思考结束后折叠 | `thinkingCollapse` | 立即热生效，仅影响之后的新请求 |
 | 会话 Credits 汇总行 | `showSessionCredits` | 立即热生效，仅影响之后的新请求 |
@@ -762,6 +775,25 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 ```
 
 `proxyUrl: "direct"` 表示该账号强制直连，不走任何代理。
+
+### 账号级保留额度保护
+
+可以为每个账号单独配置保留底线（也可在 Admin 面板「编辑账号 → 额度保护」中可视化设置），剩余额度触达底线时自动暂停该账号并切换下一可用账号，下个重置周期自动恢复：
+
+```json
+[
+  {
+    "refreshToken": "token-a",
+    "authMethod": "social",
+    "reservePercent": 20,
+    "reserveCredits": 1000
+  }
+]
+```
+
+- `reservePercent`（可选，范围 `(0, 100)`）：按当前套餐总额百分比保留。
+- `reserveCredits`（可选，范围 `> 0`）：按固定 credits 保留。
+- 两项同时配置时取较高者生效（`max(总限额 × reservePercent / 100, reserveCredits)`）。
 
 ### Region 配置优先级
 
@@ -983,6 +1015,7 @@ Authorization: Bearer your-api-key
 | `*qwen*` | `qwen3-coder-next` |
 | `*kimi*` | `kimi-k3` |
 | `*grok*` | `grok-4.7` |
+| `*ergo*` | `amazon-ergo` |
 | `*gpt*`（含 astra，或含 6.2/6-2） | `gpt-6.2-astra` |
 | `*gpt*`（含 luna 且含 6 版本号，如 `gpt-6-luna`） | `gpt-6-luna` |
 | `*gpt*`（含 terra） | `gpt-5.6-terra` |
@@ -1162,12 +1195,11 @@ MIT
 感谢所有为本项目做出贡献的开发者（排名不分先后）：
 
 - [jayus71](https://github.com/jayus71) — [#53](https://github.com/TsinHzl/kiro2cc-proxy/pull/53)
-- [fhy12130-afk](https://github.com/fhy12130-afk) — [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
+- [fhy12130-afk](https://github.com/fhy12130-afk) — [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
 - [kosuke-zhang](https://github.com/kosuke-zhang) — [#28](https://github.com/TsinHzl/kiro2cc-proxy/pull/28)
 - [lqzhgood](https://github.com/lqzhgood) — [#37](https://github.com/TsinHzl/kiro2cc-proxy/pull/37), [#35](https://github.com/TsinHzl/kiro2cc-proxy/pull/35), [#33](https://github.com/TsinHzl/kiro2cc-proxy/pull/33)
-- [freefish1218](https://github.com/freefish1218) — [#62](https://github.com/TsinHzl/kiro2cc-proxy/pull/62)
 - [xhsngdsan](https://github.com/xhsngdsan)
-- [zbjincheng](https://github.com/zbjincheng) — [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
+- [zbjincheng](https://github.com/zbjincheng) — [#75](https://github.com/TsinHzl/kiro2cc-proxy/pull/75), [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
 
 **致谢**——以下 Issue 直接推动了关键修复：
 
@@ -1180,5 +1212,6 @@ MIT
 - [SunNorthGod](https://github.com/SunNorthGod) — [#9](https://github.com/TsinHzl/kiro2cc-proxy/issues/9), [#8](https://github.com/TsinHzl/kiro2cc-proxy/issues/8)
 - [RecordingTheSmile](https://github.com/RecordingTheSmile) — [#44](https://github.com/TsinHzl/kiro2cc-proxy/issues/44)
 - [zbjincheng](https://github.com/zbjincheng) — [#70](https://github.com/TsinHzl/kiro2cc-proxy/issues/70), [#59](https://github.com/TsinHzl/kiro2cc-proxy/issues/59)
+- [tokenflows-org](https://github.com/tokenflows-org) — [#74](https://github.com/TsinHzl/kiro2cc-proxy/issues/74)
 
 > 感谢每一位提交 Issue、反馈建议和参与讨论的用户，是你们让这个项目不断完善。
