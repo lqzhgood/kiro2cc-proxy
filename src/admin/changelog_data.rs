@@ -69,6 +69,64 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.7".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "账号管理新增 Kiro OAuth 登录（Social / 设备码），重复账号按邮箱级去重",
+                        "Account management now supports Kiro OAuth login (social / device code), with duplicate accounts deduplicated by email",
+                    ),
+                    Bilingual::new(
+                        "新增账号导出功能，可输出格式化 KAM JSON",
+                        "Added account export, producing formatted KAM JSON",
+                    ),
+                    Bilingual::new(
+                        "账号表格新增「模型数」徽标，余额弹窗标题展示该账号支持的模型总数",
+                        "The account table now shows a model-count badge, and the balance dialog title displays the total number of models supported by each account",
+                    ),
+                ]),
+                improve_group(vec![Bilingual::new(
+                    "账号页移除手动粘贴添加账号入口，统一改用登录按钮",
+                    "The manual paste entry for adding accounts has been removed in favor of the login button",
+                )]),
+                fix_group(vec![Bilingual::new(
+                    "修复玻璃主题下导出弹窗复选框选中态不可见",
+                    "Fixed the export dialog checkboxes having an invisible selected state under the glass theme",
+                )]),
+            ],
+        },
+        ReleaseNote {
+            version: "3.6.6".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "对话页图片支持点击放大查看，可在会话内切换多图，并支持滚轮、点击缩放与拖拽平移",
+                        "Images in the chat page can now be enlarged on click, with navigation across all images in the session plus wheel and click zoom and drag panning",
+                    ),
+                    Bilingual::new(
+                        "对话页流式输出中显示「生成中」胶囊指示",
+                        "The chat page now shows a Generating pill while streaming output is in progress",
+                    ),
+                    Bilingual::new(
+                        "账号余额弹窗新增「支持模型」列表",
+                        "The account balance dialog now lists the models supported by each account",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复用量详情页整页滚动与底部大片空白的问题，改为仅日志区域内部滚动",
+                        "Fixed the usage detail page scrolling as a whole and leaving a large blank area at the bottom; scrolling is now kept inside the log area",
+                    ),
+                    Bilingual::new(
+                        "修复切回对话页时重复拉取会话并闪加载态的问题",
+                        "Fixed re-fetching the session with a loading flash when switching back to the chat page",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.6.5".to_string(),
             is_latest: false,
             groups: vec![fix_group(vec![Bilingual::new(

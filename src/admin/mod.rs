@@ -26,6 +26,7 @@ mod dump_handler;
 mod error;
 mod fork_import;
 mod handlers;
+mod kiro_login;
 mod log_handler;
 mod middleware;
 mod model_release;

@@ -502,11 +502,28 @@
     border-color: var(--glass-border);
   }
 
-  :root.canvas-gradient .bg-glass-pop :where(.bg-surface):not(.bg-control-glass):not([class*="hover:bg-"]) {
+  /* 选中/半选态复选框保留 brand 填充：其 data-[state=checked]:bg-brand 特异性低于本规则，
+     不排除会被压成半透明，白色勾号在浅色背景上不可见 */
+  :root.canvas-gradient .bg-glass-pop :where(.bg-surface):not(.bg-control-glass):not([class*="hover:bg-"]):not([data-state="checked"]):not([data-state="indeterminate"]) {
     background-color: color-mix(in srgb, var(--surface) 45%, transparent);
   }
 
   :root.canvas-gradient .bg-glass-pop :where(.bg-surface[class*="border-transparent"]):not(.bg-control-glass):not([class*="hover:bg-"]) {
+    border-color: var(--glass-border);
+  }
+
+  /* 余额弹窗 BalanceDialog（.credential-dialog，仅此弹窗）：内容区大卡片与徽章/图标芯片全部改为全透明，
+     让弹窗极光底纹贯通整窗，避免多层白色块层层叠出灰白面。
+     选择器优先级高于上方通用 .bg-glass-pop 规则，不影响模型弹窗 / 下拉菜单 / toast；
+     关闭极光玻璃开关（无 canvas-gradient）时不命中，保持原有实底。 */
+  :root.canvas-gradient .bg-glass-pop.credential-dialog
+    :where(.bg-surface, .bg-surface-2, .bg-surface-3):not(.bg-control-glass):not([class*="hover:bg-"]) {
+    background-color: transparent;
+  }
+
+  /* 透明后靠玻璃描边维持层次与可点击控件的轮廓识别 */
+  :root.canvas-gradient .bg-glass-pop.credential-dialog
+    :where(.bg-surface, .bg-surface-2, .bg-surface-3)[class*="border-transparent"]:not(.bg-control-glass) {
     border-color: var(--glass-border);
   }
 
