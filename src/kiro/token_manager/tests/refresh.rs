@@ -22,8 +22,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_validate_refresh_token_valid() {
-        let mut credentials = KiroCredentials::default();
-        credentials.refresh_token = Some("a".repeat(150));
+        let credentials = KiroCredentials {
+            refresh_token: Some("a".repeat(150)),
+            ..Default::default()
+        };
         let result = validate_refresh_token(&credentials);
         assert!(result.is_ok());
     }
@@ -462,6 +464,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_apply_update_fields_max_rpm() {
+        let mut cred = KiroCredentials::default();
+        assert_eq!(cred.max_rpm, 0);
+
+        let update = crate::admin::types::UpdateCredentialRequest {
+            max_rpm: Some(30),
+            ..Default::default()
+        };
+        MultiTokenManager::apply_update_fields(&mut cred, &update);
+        assert_eq!(cred.max_rpm, 30);
+
+        // None 表示不更新该字段
+        MultiTokenManager::apply_update_fields(
+            &mut cred,
+            &crate::admin::types::UpdateCredentialRequest::default(),
+        );
+        assert_eq!(cred.max_rpm, 30);
+
+        // Some(0) 表示恢复不限
+        let update = crate::admin::types::UpdateCredentialRequest {
+            max_rpm: Some(0),
+            ..Default::default()
+        };
+        MultiTokenManager::apply_update_fields(&mut cred, &update);
+        assert_eq!(cred.max_rpm, 0);
+    }
+
+    #[test]
     fn test_apply_update_fields_provider() {
         let mut cred = KiroCredentials::default();
 
@@ -553,7 +583,7 @@ pub(crate) mod tests {
             "https://example.com/ListAvailableProfiles",
             "https://example.com/",
         ] {
-            let req = with_kiro_ide_headers(client.post(url), &agents)
+            let req = with_kiro_ide_headers(client.post(url), &agents, &credentials)
                 .build()
                 .unwrap();
             let h = req.headers();
@@ -564,6 +594,29 @@ pub(crate) mod tests {
             );
             assert!(h.contains_key("amz-sdk-invocation-id"));
             assert_eq!(h["amz-sdk-request"], "attempt=1; max=1");
+            // 普通账号不应带 External IdP 身份类头
+            assert!(!h.contains_key("TokenType"));
+        }
+    }
+
+    #[test]
+    fn test_kiro_ide_headers_add_external_idp_token_type() {
+        let credentials = KiroCredentials {
+            auth_method: Some("external_idp".to_string()),
+            ..Default::default()
+        };
+        let config = crate::model::config::Config::default();
+        let agents = kiro_ide_user_agents(&credentials, &config);
+        let client = reqwest::Client::new();
+
+        for url in [
+            "https://example.com/ListAvailableProfiles",
+            "https://example.com/getUsageLimits",
+        ] {
+            let req = with_kiro_ide_headers(client.get(url), &agents, &credentials)
+                .build()
+                .unwrap();
+            assert_eq!(req.headers()["TokenType"], "EXTERNAL_IDP");
         }
     }
 

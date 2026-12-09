@@ -69,6 +69,78 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.9".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![Bilingual::new(
+                    "模型列表静态回退表补充 Claude Opus / Sonnet / Haiku 5.5 系列（含 thinking 版本）",
+                    "The static fallback model list now includes the Claude Opus, Sonnet and Haiku 5.5 series, with thinking variants",
+                )]),
+                improve_group(vec![
+                    Bilingual::new(
+                        "导入 Entra ID（External IdP）账号时新增校验：clientId 须为 UUID；tokenEndpoint 与 issuerUrl 须同租户且属于 Microsoft 登录域名；scopes 须包含 offline_access 与 codewhisperer scope；profileArn 必填",
+                        "Importing Entra ID (External IdP) accounts now validates the clientId (must be a UUID), same-tenant tokenEndpoint and issuerUrl on Microsoft login domains, scopes (must include offline_access and a codewhisperer scope), and a required profileArn",
+                    ),
+                    Bilingual::new(
+                        "External IdP 账号刷新前校验 tokenEndpoint：非 loopback 地址须为默认 443 端口的 https，且不能是 IP 地址，也不能带用户信息、查询参数或 fragment（本机 loopback 联调除外）",
+                        "External IdP accounts now validate tokenEndpoint before refresh: non-loopback URLs must use https on the default port 443, must not be IP addresses, and must not contain userinfo, a query or a fragment (loopback is still allowed for local testing)",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复 External IdP 账号的用量、模型列表、Profile 与 MCP 请求未携带 TokenType 头，控制面返回 Invalid token 的问题",
+                        "Fixed usage, model list, profile and MCP requests of External IdP accounts missing the TokenType header, which made the control plane return Invalid token",
+                    ),
+                    Bilingual::new(
+                        "修复持有真实 profileArn 的 External IdP 企业账号被排除出 Opus 路由的问题",
+                        "Fixed External IdP enterprise accounts with a real profileArn being excluded from Opus routing",
+                    ),
+                    Bilingual::new(
+                        "修复 KAM 导入时 External IdP 公共客户端（无 clientSecret）被误判为 social、走错刷新链路的问题",
+                        "Fixed KAM import treating External IdP public clients (no clientSecret) as social, which sent them down the wrong refresh path",
+                    ),
+                    Bilingual::new(
+                        "修复智能路由伪模型 auto 被计入账号模型数、模型页汇总与余额弹窗支持模型数的问题",
+                        "Fixed the auto smart-routing pseudo model being counted in account model counts, model page totals and the balance dialog's supported-model count",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
+            version: "3.6.8".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "每账号 RPM 上限改为账号级设置，移入账号编辑弹窗",
+                        "The per-account RPM limit is now an account-level setting, moved into the account edit dialog",
+                    ),
+                    Bilingual::new(
+                        "支持显式会话标识（X-Session-Id / X-Conversation-Id），并将 OpenAI 推理强度透传到上游",
+                        "Added explicit session identifiers (X-Session-Id / X-Conversation-Id) and pass OpenAI reasoning effort through to upstream",
+                    ),
+                    Bilingual::new(
+                        "模型页新增模型定价列；对话页代码块支持按语言语法高亮",
+                        "The models page now has a pricing column, and code blocks in the chat page support per-language syntax highlighting",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复长会话中累积的 token 预算提示被重复注入当前消息，现只保留最新一条（#78）",
+                        "Fixed accumulated token-budget reminders being injected repeatedly into the current message in long sessions; only the latest one is kept now (#78)",
+                    ),
+                    Bilingual::new(
+                        "修复模型定价口径与缓存读取显示为 0 的问题",
+                        "Fixed model pricing figures and cache-read tokens being displayed as 0",
+                    ),
+                    Bilingual::new(
+                        "修复模型数徽标在缓存过期后整列消失，以及使用日志过滤条件残留的问题",
+                        "Fixed the model-count badge column disappearing after cache expiry, and stale usage-log filters persisting",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.6.7".to_string(),
             is_latest: false,
             groups: vec![
@@ -230,7 +302,7 @@ pub fn build_release_notes() -> Vec<ReleaseNote> {
                 ]),
                 improve_group(vec![Bilingual::new(
                     "账号管理页积分数值保留两位小数并裁掉末尾 0，列表面板撑满视口、滚动收敛在列表区域内；API Key 列表默认按序号升序排列",
-                    "The account page shows credits with up to two decimals (trailing zeros trimmed), the list panel fills the viewport with scrolling kept inside the list, and the API Key list is sorted by index ascending by default",
+                    "The account page shows credits with up to two decimals (trailing zeros trimmed), the list panel fills the viewport with scrolling kept inside the list, and the API Key list is sorted by serial number ascending by default",
                 )]),
                 fix_group(vec![
                     Bilingual::new(
@@ -255,7 +327,7 @@ pub fn build_release_notes() -> Vec<ReleaseNote> {
                     ),
                     Bilingual::new(
                         "账号管理表格消费额度列新增额度重置倒计时展示",
-                        "The account table's Used Quota column now shows a countdown to quota reset",
+                        "The account table's Consumption column now shows a countdown to quota reset",
                     ),
                     Bilingual::new(
                         "全新极光渐变与磨砂玻璃视觉升级：主题设置新增「极光玻璃」开关（默认开启），并同步对齐用户端极光风格及新增用量指标栏与环形进度组件",

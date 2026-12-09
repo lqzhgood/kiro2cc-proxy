@@ -14,7 +14,7 @@ import { copyToClipboard } from '@/lib/clipboard'
 import { KIRO_MODELS_DOC_URL } from '@/lib/constants'
 import { extractErrorMessage } from '@/lib/utils'
 import { localeTag } from '@/lib/locale'
-import type { ModelItem } from '@/types/api'
+import type { ModelItem, ModelPricing } from '@/types/api'
 import {
   AUTO_MODEL_ID,
   FAMILY_AUTO,
@@ -89,7 +89,20 @@ const RATE_STATUS: Readonly<Record<RateStatus, { cls: string; pip: string; label
 
 /** 指标卡脚注最多列出的家族数 */
 const FAMILY_PREVIEW = 3
-const COLUMN_WIDTHS: (number | undefined)[] = [44, undefined, 118, 124, 96, 158, 108, 52]
+const COLUMN_WIDTHS: (number | undefined)[] = [44, undefined, 118, 124, 96, 158, 140, 108, 52]
+
+/**
+ * 单模型定价文案：`$5 / $0.5 / $25`，单位美元/百万 tokens。
+ * 列序由表头「输入 / 缓存读取 / 输出」界定，格内不再重复标签。
+ * 去掉无意义的尾零（$0.50 → $0.5），0 价（官方未公布缓存价）显示为 `$0`。
+ */
+function formatPricing(pricing: ModelPricing): string {
+  const money = (value: number): string => {
+    if (!Number.isFinite(value)) return '—'
+    return `$${Number(value.toFixed(4))}`
+  }
+  return `${money(pricing.input)} / ${money(pricing.cacheRead)} / ${money(pricing.output)}`
+}
 
 /** 输入模态徽章：Text 走中性面、Image 走品牌软底 —— 均复用既有设计令牌，不新增色板 */
 const MODALITY_TAG: Readonly<Record<InputModality, { cls: string; labelKey: string }>> = {
@@ -138,9 +151,11 @@ export function ModelListPage() {
   const [query, setQuery] = useState('')
 
   const models = data?.data ?? []
-  const allRange = rateRange(models)
+  // auto 为本代理的智能路由伪模型（owned_by=kiro），非上游真实模型，一律不计入统计
+  const realModels = models.filter((m) => m.id !== AUTO_MODEL_ID)
+  const allRange = rateRange(realModels)
   const maxRate = allRange?.max ?? 0
-  const syncedCount = models.filter((m) => m.rate_multiplier != null).length
+  const syncedCount = realModels.filter((m) => m.rate_multiplier != null).length
   // 家族统计走品牌口径（Claude 5.x/4.x/3.x 同属 Claude 一族），auto 不计入
   const familyGroups = groupByFamilyWith(models, familyBrand).filter((g) => g.name !== FAMILY_AUTO)
   // auto 为本代理的智能路由伪模型（owned_by=kiro），非真实上游提供方，不计入
@@ -149,7 +164,7 @@ export function ModelListPage() {
       .filter((m) => m.id !== AUTO_MODEL_ID && m.owned_by !== '' && m.owned_by !== 'unknown')
       .map((m) => m.owned_by)
   ).size
-  const outputs = models.map((m) => m.max_tokens)
+  const outputs = realModels.map((m) => m.max_tokens)
 
   const q = query.trim().toLowerCase()
   const filtered = models.filter(
@@ -213,7 +228,7 @@ export function ModelListPage() {
 
       <MetricsBar>
         <Metric label={t('models.metricTotalLabel')} icon={<Boxes />}>
-          <MetricValue value={String(models.length)} unit={t('models.unitModels')} />
+          <MetricValue value={String(realModels.length)} unit={t('models.unitModels')} />
           <MetricFoot className="truncate">
             <span>{t('models.metricProviders', { n: providerCount })}</span>
             {outputs.length > 0 && (
@@ -254,7 +269,10 @@ export function ModelListPage() {
         </Metric>
 
         <Metric label={t('models.metricRateCoverageLabel')} icon={<CheckCircle2 />}>
-          <MetricValue value={String(syncedCount)} unit={t('models.metricRateOfTotal', { total: models.length })} />
+          <MetricValue
+            value={String(syncedCount)}
+            unit={t('models.metricRateOfTotal', { total: realModels.length })}
+          />
           <MetricFoot className="truncate">
             <span>
               {t(
@@ -275,11 +293,11 @@ export function ModelListPage() {
             {allRange ? (
               <>
                 <span className="truncate">
-                  {t('models.metricRateLowest', { name: rateModelName(models, allRange.min) })}
+                  {t('models.metricRateLowest', { name: rateModelName(realModels, allRange.min) })}
                 </span>
                 <FootSep />
                 <span className="truncate">
-                  {t('models.metricRateHighest', { name: rateModelName(models, allRange.max) })}
+                  {t('models.metricRateHighest', { name: rateModelName(realModels, allRange.max) })}
                 </span>
               </>
             ) : (
@@ -330,6 +348,7 @@ export function ModelListPage() {
                 <th className={TH_BASE}>{t('models.colInputTypes')}</th>
                 <th className={`${TH_BASE} text-right`}>{t('models.colMaxTokens')}</th>
                 <th className={TH_BASE}>{t('models.colRateMultiplier')}</th>
+                <th className={TH_BASE}>{t('models.colPricing')}</th>
                 <th className={TH_BASE}>{t('models.colStatus')}</th>
                 <th className={`${TH_BASE} text-right`}>{t('models.colActions')}</th>
               </tr>
@@ -451,6 +470,18 @@ export function ModelListPage() {
                             )}
                           </td>
                           <td className={CELL}>
+                            {model.pricing == null ? (
+                              <span className="font-mono text-[12px] text-ink-3">—</span>
+                            ) : (
+                              <span
+                                className="whitespace-nowrap font-mono text-[12px] tabular-nums text-ink-2"
+                                title={t('models.colPricingHint')}
+                              >
+                                {formatPricing(model.pricing)}
+                              </span>
+                            )}
+                          </td>
+                          <td className={CELL}>
                             <span className={`${TAG_BASE} ${visual.cls}`}>
                               <span className={`size-[5px] flex-none rounded-full ${visual.pip}`} aria-hidden="true" />
                               {t(visual.labelKey)}
@@ -481,9 +512,14 @@ export function ModelListPage() {
 
         <div className={PANEL_FOOT}>
           <span>{t('models.footRateNote')}</span>
+          <FootSep />
+          <span>{t('models.footPricingNote')}</span>
           <span className="ml-auto">
             {/* 家族数与顶部指标卡同口径（familyBrand 品牌分组、auto 不计入），避免同一页出现两个不同的数 */}
-            {t('models.footTotals', { models: filtered.length, families: familyGroups.length })}
+            {t('models.footTotals', {
+              models: filtered.filter((m) => m.id !== AUTO_MODEL_ID).length,
+              families: familyGroups.length,
+            })}
           </span>
         </div>
       </section>

@@ -29,6 +29,7 @@ mod handlers;
 mod kiro_login;
 mod log_handler;
 mod middleware;
+mod model_pricing;
 mod model_release;
 mod router;
 mod service;
@@ -36,6 +37,7 @@ pub mod types;
 mod ui_preferences_handler;
 mod zip;
 
+pub use handlers::remove_legacy_max_rpm_key;
 pub use middleware::AdminState;
 pub use router::create_admin_router;
 pub use service::AdminService;

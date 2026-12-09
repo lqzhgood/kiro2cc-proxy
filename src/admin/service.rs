@@ -9,7 +9,9 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::kiro::model::credentials::KiroCredentials;
+use crate::kiro::model::credentials::{
+    KiroCredentials, canonicalize_auth_method_value, prepare_external_idp_import,
+};
 use crate::kiro::model::usage_limits::UsageLimitsResponse;
 use crate::kiro::token_manager::{MultiTokenManager, UsageLimitsUnsupportedError};
 use crate::model::throttle_log::ThrottleLogStore;
@@ -48,6 +50,7 @@ fn live_model_to_admin_item(
         released_at: release.release_date(&info.model_id),
         description: info.description.clone(),
         input_types: info.supported_input_types.clone(),
+        pricing: super::model_pricing::model_pricing(&info.model_id),
     }
 }
 
@@ -58,6 +61,7 @@ fn fallback_model_to_admin_item(
     model: crate::anthropic::types::Model,
     release: &super::model_release::ModelReleaseTracker,
 ) -> super::types::AdminModelItem {
+    let pricing = super::model_pricing::model_pricing(&model.id);
     super::types::AdminModelItem {
         released_at: release.release_date(&model.id),
         model,
@@ -65,6 +69,7 @@ fn fallback_model_to_admin_item(
         description: None,
         // 静态表不声明模态：不做猜测，交由前端展示「未返回」
         input_types: Vec::new(),
+        pricing,
     }
 }
 
@@ -108,6 +113,58 @@ pub struct AdminService {
 /// 模型数缓存有效期：30 分钟（`ListAvailableModels` 是上游实时调用，不宜过频）
 const MODEL_COUNT_TTL_SECS: f64 = 30.0 * 60.0;
 
+/// 归一化添加账号请求：统一认证方式别名，并对 external_idp 做导入校验。
+///
+/// Enterprise External IdP 是公共客户端，KAM 导出可能只带 `clientId` +
+/// `tokenEndpoint` 而没有 `clientSecret`，因此不能只按显式 `authMethod` 分流。
+fn normalize_add_request(
+    mut req: AddCredentialRequest,
+) -> Result<AddCredentialRequest, AdminServiceError> {
+    let auth_method = canonicalize_auth_method_value(req.auth_method.trim()).to_ascii_lowercase();
+    let has_token_endpoint = req
+        .token_endpoint
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_issuer_url = req
+        .issuer_url
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_client_secret = req
+        .client_secret
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    // 只在未显式声明其他认证方式（反序列化缺省为 social）时，才按公共客户端
+    // 字段推断 external_idp；显式 idc 不会被 tokenEndpoint 覆盖。
+    let is_external_idp = auth_method == "external_idp"
+        || (auth_method == "social"
+            && (has_token_endpoint || has_issuer_url)
+            && !has_client_secret);
+    if is_external_idp {
+        let import = prepare_external_idp_import(
+            req.client_id.as_deref(),
+            req.token_endpoint.as_deref(),
+            req.issuer_url.as_deref(),
+            req.scopes.as_deref(),
+            req.profile_arn.as_deref(),
+            req.provider.as_deref(),
+        )
+        .map_err(|e| {
+            AdminServiceError::InvalidCredential(format!("external_idp 导入校验失败: {e}"))
+        })?;
+        tracing::debug!(issuer = %import.issuer_url, "external_idp 导入校验通过");
+        req.auth_method = "external_idp".to_string();
+        req.client_id = Some(import.client_id);
+        req.token_endpoint = Some(import.token_endpoint);
+        req.scopes = Some(import.scopes);
+        req.profile_arn = Some(import.profile_arn);
+        req.provider = Some(import.provider);
+        req.client_secret = None;
+    } else {
+        req.auth_method = auth_method;
+    }
+    Ok(req)
+}
+
 impl AdminService {
     pub fn new(token_manager: Arc<MultiTokenManager>) -> Self {
         let cache_path = token_manager
@@ -131,21 +188,32 @@ impl AdminService {
         }
     }
 
-    /// 读取缓存的模型数（未缓存或已过期返回 None）
+    /// 读取最近一次成功拉取的模型数（不判过期：TTL 到期后仍展示旧值，待下次模型数刷新覆盖）
+    ///
+    /// 若判过期，账号列表会在 TTL 到期后的每次重拉里把 `model_count` 置空，
+    /// 前端徽标整列消失且无法自行恢复。是否值得刷新由 `model_count_is_fresh` 判断。
     fn cached_model_count(&self, id: u64) -> Option<u32> {
-        let now = Utc::now().timestamp() as f64;
-        let cache = self.model_count_cache.lock();
-        cache
+        self.model_count_cache
+            .lock()
             .get(&id)
-            .filter(|(cached_at, _)| now - cached_at < MODEL_COUNT_TTL_SECS)
             .map(|(_, count)| *count)
+    }
+
+    /// 模型数缓存是否仍在有效期内（期内无需刷新上游）
+    fn model_count_is_fresh(&self, id: u64) -> bool {
+        let now = Utc::now().timestamp() as f64;
+        self.model_count_cache
+            .lock()
+            .get(&id)
+            .is_some_and(|(cached_at, _)| now - cached_at < MODEL_COUNT_TTL_SECS)
     }
 
     /// 刷新单个账号的模型数并写缓存；上游失败返回 None（不覆盖旧缓存以外的东西）
     async fn refresh_model_count(&self, id: u64) -> Option<u32> {
         match self.token_manager.list_available_models_for(id).await {
             Ok(resp) => {
-                let count = resp.models.len() as u32;
+                // auto 是本代理的智能路由伪模型（owned_by=kiro），非上游真实模型，不计入数量
+                let count = resp.models.iter().filter(|m| m.model_id != "auto").count() as u32;
                 self.model_count_cache
                     .lock()
                     .insert(id, (Utc::now().timestamp() as f64, count));
@@ -171,7 +239,7 @@ impl AdminService {
             .into_iter()
             .filter(|e| !e.disabled)
             .map(|e| e.id)
-            .filter(|id| self.cached_model_count(*id).is_none())
+            .filter(|id| !self.model_count_is_fresh(*id))
             .collect();
 
         // 并发刷新：每个账号一轮 token 刷新 + 最长 15s 的 ListAvailableModels，
@@ -266,6 +334,7 @@ impl AdminService {
                 has_proxy: entry.has_proxy,
                 proxy_url: entry.proxy_url,
                 thinking_adaptive: entry.thinking_adaptive,
+                max_rpm: entry.max_rpm,
                 reserve_percent: entry.reserve_percent,
                 reserve_credits: entry.reserve_credits,
                 health_status: entry.health_status,
@@ -463,6 +532,8 @@ impl AdminService {
         &self,
         req: AddCredentialRequest,
     ) -> Result<AddCredentialResponse, AdminServiceError> {
+        let req = normalize_add_request(req)?;
+
         // 构建账号对象
         let email = req.email.clone();
         let initially_disabled = req.disabled;
@@ -495,6 +566,7 @@ impl AdminService {
             disabled: initially_disabled,
             endpoint: None,
             thinking_adaptive: true, // 新添加的账号默认注入 thinking 字段（默认开启）
+            max_rpm: 0,
             reserve_percent: req.reserve_percent,
             reserve_credits: req.reserve_credits,
             created_at: None, // 由 token_manager::add_credential 统一写入添加时间
@@ -680,16 +752,6 @@ impl AdminService {
             .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
         Ok(LoadBalancingModeResponse { mode: req.mode })
-    }
-
-    /// 热切换每账号 RPM 上限（0 = 不限），仅影响运行时，持久化由 handler 负责
-    pub fn set_max_rpm_per_credential(&self, value: u32) {
-        self.token_manager.set_max_rpm_per_credential(value);
-    }
-
-    /// 获取每账号 RPM 上限运行时当前值（含热切换后的值；0 = 不限）
-    pub fn max_rpm_per_credential(&self) -> u32 {
-        self.token_manager.max_rpm_per_credential()
     }
 
     /// 获取全局 kiro-cli 请求形态开关的当前值
@@ -1073,6 +1135,119 @@ mod tests {
     use crate::model::config::Config;
     use chrono::Duration;
 
+    const EXT_CLIENT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const EXT_TENANT_ID: &str = "11111111-2222-4333-8444-555555555555";
+    const EXT_PROFILE_ARN: &str =
+        "arn:aws:codewhisperer:us-east-1:123456789012:profile/TENANTPROFILE";
+
+    fn add_req(json: serde_json::Value) -> AddCredentialRequest {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn external_idp_json() -> serde_json::Value {
+        serde_json::json!({
+            "refreshToken": "external-refresh-token",
+            "clientId": EXT_CLIENT_ID.to_uppercase(),
+            "tokenEndpoint": format!("https://login.microsoftonline.com/{EXT_TENANT_ID}/oauth2/v2.0/token"),
+            "issuerUrl": format!("https://login.microsoftonline.com/{EXT_TENANT_ID}/v2.0"),
+            "scopes": format!("api://{EXT_CLIENT_ID}/codewhisperer:conversations offline_access"),
+            "profileArn": EXT_PROFILE_ARN,
+            "provider": "ExternalIdp",
+        })
+    }
+
+    #[test]
+    fn normalize_add_request_infers_external_idp_from_public_client_fields() {
+        // 不带 authMethod、也没有 clientSecret：按 tokenEndpoint + clientId 推断
+        let req = normalize_add_request(add_req(external_idp_json())).unwrap();
+        assert_eq!(req.auth_method, "external_idp");
+        assert_eq!(req.client_id.as_deref(), Some(EXT_CLIENT_ID));
+        assert_eq!(req.profile_arn.as_deref(), Some(EXT_PROFILE_ARN));
+        assert_eq!(req.provider.as_deref(), Some("AzureAD"));
+        assert!(req.client_secret.is_none());
+        assert!(req.scopes.as_deref().unwrap().contains("offline_access"));
+    }
+
+    #[test]
+    fn normalize_add_request_rejects_external_idp_without_profile_arn() {
+        let mut json = external_idp_json();
+        json.as_object_mut().unwrap().remove("profileArn");
+        let err = normalize_add_request(add_req(json)).unwrap_err();
+        assert!(
+            matches!(&err, AdminServiceError::InvalidCredential(msg) if msg.contains("profileArn")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn normalize_add_request_does_not_override_explicit_idc() {
+        // 显式 idc + tokenEndpoint + 缺 clientSecret：不能改判成 external_idp
+        let req = normalize_add_request(add_req(serde_json::json!({
+            "refreshToken": "idc-refresh-token",
+            "authMethod": "idc",
+            "clientId": "client-id",
+            "tokenEndpoint": format!("https://login.microsoftonline.com/{EXT_TENANT_ID}/oauth2/v2.0/token"),
+        })))
+        .unwrap();
+        assert_eq!(req.auth_method, "idc");
+    }
+
+    #[test]
+    fn normalize_add_request_infers_external_idp_from_issuer_url_only() {
+        // 只带 issuerUrl（无 tokenEndpoint / clientSecret）：与前端 inferAuthMethod 一致，
+        // 推断为 external_idp 并由 issuerUrl 推导 tokenEndpoint
+        let mut json = external_idp_json();
+        json.as_object_mut().unwrap().remove("tokenEndpoint");
+        let req = normalize_add_request(add_req(json)).unwrap();
+        assert_eq!(req.auth_method, "external_idp");
+        assert!(
+            req.token_endpoint
+                .as_deref()
+                .is_some_and(|v| v.ends_with("/oauth2/v2.0/token"))
+        );
+    }
+
+    #[test]
+    fn normalize_add_request_issuer_url_does_not_override_explicit_idc() {
+        let req = normalize_add_request(add_req(serde_json::json!({
+            "refreshToken": "idc-refresh-token",
+            "authMethod": "idc",
+            "clientId": "client-id",
+            "issuerUrl": format!("https://login.microsoftonline.com/{EXT_TENANT_ID}/v2.0"),
+        })))
+        .unwrap();
+        assert_eq!(req.auth_method, "idc");
+    }
+
+    #[test]
+    fn normalize_add_request_treats_blank_client_secret_as_absent() {
+        let mut json = external_idp_json();
+        json.as_object_mut()
+            .unwrap()
+            .insert("clientSecret".into(), "   ".into());
+        let req = normalize_add_request(add_req(json)).unwrap();
+        assert_eq!(req.auth_method, "external_idp");
+        assert!(req.client_secret.is_none());
+    }
+
+    #[test]
+    fn normalize_add_request_keeps_social_and_idc_auth_methods() {
+        let social = normalize_add_request(add_req(serde_json::json!({
+            "refreshToken": "social-refresh-token",
+        })))
+        .unwrap();
+        assert_eq!(social.auth_method, "social");
+
+        let idc = normalize_add_request(add_req(serde_json::json!({
+            "refreshToken": "idc-refresh-token",
+            "authMethod": "IDC",
+            "clientId": "client-id",
+            "clientSecret": "client-secret",
+        })))
+        .unwrap();
+        assert_eq!(idc.auth_method, "idc");
+    }
+
     fn fake_info(
         model_id: &str,
         model_name: &str,
@@ -1095,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cached_model_count_respects_ttl() {
+    fn test_model_count_cache_is_stale_while_revalidate() {
         let manager = MultiTokenManager::new(Config::default(), vec![], None, None, false).unwrap();
         let service = AdminService::new(Arc::new(manager));
         let now = Utc::now().timestamp() as f64;
@@ -1106,10 +1281,15 @@ mod tests {
             cache.insert(3, (now - MODEL_COUNT_TTL_SECS + 1.0, 9)); // 差 1 秒未过期
         }
 
+        // 过期值仍返回旧值（避免徽标消失），新鲜度单独判定
         assert_eq!(service.cached_model_count(1), Some(7));
-        assert_eq!(service.cached_model_count(2), None);
+        assert!(service.model_count_is_fresh(1));
+        assert_eq!(service.cached_model_count(2), Some(7));
+        assert!(!service.model_count_is_fresh(2));
         assert_eq!(service.cached_model_count(3), Some(9));
+        assert!(service.model_count_is_fresh(3));
         assert_eq!(service.cached_model_count(99), None); // 未缓存
+        assert!(!service.model_count_is_fresh(99));
     }
 
     #[test]
@@ -1336,6 +1516,7 @@ mod tests {
                 released_at: None,
                 description: None,
                 input_types: Vec::new(),
+                pricing: super::super::model_pricing::model_pricing(id),
             }
         }
 
@@ -1504,10 +1685,11 @@ mod tests {
     /// inline 测试 helper：构造一个有效 access_token/expires_at 的 KiroCredentials
     /// （替代 token_manager.rs 内私有的 make_valid_cred）
     fn make_valid_cred(token: &str) -> KiroCredentials {
-        let mut c = KiroCredentials::default();
-        c.access_token = Some(token.to_string());
-        c.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
-        c
+        KiroCredentials {
+            access_token: Some(token.to_string()),
+            expires_at: Some((Utc::now() + Duration::hours(1)).to_rfc3339()),
+            ..Default::default()
+        }
     }
 
     /// 验证 `get_all_credentials` 返回的 `throttle_count` 取自 store 的 7 天窗口计数
