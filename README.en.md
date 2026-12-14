@@ -129,7 +129,7 @@ EOF
 
 ### Step 4: Add Kiro Accounts
 
-- Option 1 (recommended): start the service, open `http://127.0.0.1:8080/admin`, click **Sign in** on the accounts page, then choose **Social sign-in (Google / GitHub)** or **Device code sign-in (AWS Builder ID / Enterprise)** and complete the browser authorization. The account is added automatically — no extra tools and no token copying required.
+- Option 1 (recommended): start the service, open `http://127.0.0.1:8080/admin`, click **Add account** on the accounts page, then choose **Social sign-in (Google / GitHub)** or **Device code sign-in (AWS Builder ID / Enterprise)** and complete the browser authorization. The account is added automatically — no extra tools and no token copying required.
 - Option 2: use **KAM Account Import** to paste or drop the JSON exported by KAM (for existing KAM files or bulk migration).
 - Option 3: create `credentials.json` directly — see [credentials.json Format](#credentialsjson-format).
 
@@ -251,10 +251,10 @@ After setup, `app/config/config.json` is generated, the service starts, and the 
 
 ### Step 5: Add Kiro Accounts
 
-After the service starts, open the admin panel at `http://127.0.0.1:5678/admin` and click **Sign in** on the accounts management page (**recommended**):
+After the service starts, open the admin panel at `http://127.0.0.1:5678/admin` and click **Add account** on the accounts management page (**recommended**):
 
-- **Social sign-in (Google / GitHub)**: click **Sign in** → **Social sign-in**. The Kiro authorization page opens in a new tab. After signing in, the browser lands on a `127.0.0.1:3128` address (it is expected not to load); paste the full URL from the address bar back into the dialog.
-- **Device code sign-in (AWS Builder ID / Enterprise)**: click **Sign in** → **Device code sign-in**, pick the type and request a device code, then approve it on the page that opens. The dialog polls until sign-in completes.
+- **Social sign-in (Google / GitHub)**: click **Add account** → **Social sign-in**. The Kiro authorization page opens in a new tab. After signing in, the browser lands on a `127.0.0.1:3128` address (it is expected not to load); paste the full URL from the address bar back into the dialog.
+- **Device code sign-in (AWS Builder ID / Enterprise)**: click **Add account** → **Device code sign-in**, pick the type and request a device code, then approve it on the page that opens. The dialog polls until sign-in completes.
 
 You can also click **KAM Account Import** to import a KAM export (single- or multi-account JSON, paste or drag in a file; accounts are created disabled and verified automatically).
 
@@ -357,10 +357,10 @@ After setup, `app\config\config.json` is generated, the service starts, and the 
 
 ### Step 5: Add Kiro Accounts
 
-After the service starts, open the admin panel at `http://127.0.0.1:5678/admin` and click **Sign in** on the accounts management page (**recommended**):
+After the service starts, open the admin panel at `http://127.0.0.1:5678/admin` and click **Add account** on the accounts management page (**recommended**):
 
-- **Social sign-in (Google / GitHub)**: click **Sign in** → **Social sign-in**. The Kiro authorization page opens in a new tab. After signing in, the browser lands on a `127.0.0.1:3128` address (it is expected not to load); paste the full URL from the address bar back into the dialog.
-- **Device code sign-in (AWS Builder ID / Enterprise)**: click **Sign in** → **Device code sign-in**, pick the type and request a device code, then approve it on the page that opens. The dialog polls until sign-in completes.
+- **Social sign-in (Google / GitHub)**: click **Add account** → **Social sign-in**. The Kiro authorization page opens in a new tab. After signing in, the browser lands on a `127.0.0.1:3128` address (it is expected not to load); paste the full URL from the address bar back into the dialog.
+- **Device code sign-in (AWS Builder ID / Enterprise)**: click **Add account** → **Device code sign-in**, pick the type and request a device code, then approve it on the page that opens. The dialog polls until sign-in completes.
 
 You can also click **KAM Account Import** to import a KAM export (single- or multi-account JSON, paste or drag in a file; accounts are created disabled and verified automatically).
 
@@ -580,12 +580,12 @@ Using an overseas server is recommended — no proxy needed.
 
 ## 🔑 Getting Kiro Accounts
 
-### Option 1: Sign in Directly from the Admin Panel (recommended)
+### Option 1: Add an Account Directly from the Admin Panel (recommended)
 
 This is the shortest path — no Kiro IDE or KAM installation, and no token copying:
 
 1. Open the admin panel and sign in with your `adminPsw`
-2. Open the accounts page and click **Sign in** in the toolbar
+2. Open the accounts page and click **Add account** in the toolbar
 3. Choose the sign-in method:
    - **Social sign-in (Google / GitHub)**: complete the sign-in on the Kiro authorization page. The browser then lands on `http://127.0.0.1:3128/oauth/callback?code=...&state=...` (**the page not loading is expected**); paste the full URL from the address bar into the dialog and click **Finish sign-in**
    - **Device code sign-in (AWS Builder ID / Enterprise)**: pick the type (Enterprise requires Start URL and Region), click **Get device code**, and approve it on the page that opens. The dialog polls at the interval given by upstream and the account is added once approved
@@ -595,7 +595,7 @@ This is the shortest path — no Kiro IDE or KAM installation, and no token copy
 
 ### Option 2: Export from Kiro Account Manager → Import via Admin Panel
 
-> Suited for existing KAM export files or migrating many accounts at once. For day-to-day single-account setup, prefer the **Sign in** feature above.
+> Suited for existing KAM export files or migrating many accounts at once. For day-to-day single-account setup, prefer the **Add account** feature above.
 
 **Step 1: Export account JSON from Kiro Account Manager**
 
@@ -1049,6 +1049,7 @@ Features:
 - Adjust account priority
 - Check account balance
 - Reset account failure state
+- **Settings → System prompts → Manage prompts**: Save multiple presets and assign one per API key. Claude Code and Codex terminals and recognized official editor clients share the selection. It replaces all client system instructions on the next request. Choose **Default** to restore client prompts. Other clients are unaffected. Do not store secrets: remote token counting and full request dumps can include the preset.
 - **Documentation** page: client config generation (Claude Code / Codex CLI / OpenAI SDK / one-click CC Switch import), API reference and troubleshooting (examples auto-filled with the selected API key)
 
 **Admin API** (requires `x-api-key` or `Authorization: Bearer` header):
@@ -1056,6 +1057,7 @@ Features:
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/admin/credentials` | GET | List all accounts |
+| `/api/admin/system-prompt-presets` | GET / POST | Read presets and assignments / create, edit, delete or bind by API key (`presetId: null` unbinds) |
 | `/api/admin/credentials` | POST | Add an account |
 | `/api/admin/credentials/:id` | DELETE | Delete an account |
 | `/api/admin/credentials/:id/balance` | GET | Query balance |
@@ -1210,11 +1212,13 @@ This project is based on [kiro.rs](https://github.com/hank9999/kiro.rs). Thanks 
 Thanks to all the contributors of this project (in no particular order):
 
 - [jayus71](https://github.com/jayus71) — [#53](https://github.com/TsinHzl/kiro2cc-proxy/pull/53)
-- [fhy12130-afk](https://github.com/fhy12130-afk) — [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
+- [fhy12130-afk](https://github.com/fhy12130-afk) — [#82](https://github.com/TsinHzl/kiro2cc-proxy/pull/82), [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
 - [kosuke-zhang](https://github.com/kosuke-zhang) — [#28](https://github.com/TsinHzl/kiro2cc-proxy/pull/28)
 - [lqzhgood](https://github.com/lqzhgood) — [#37](https://github.com/TsinHzl/kiro2cc-proxy/pull/37), [#35](https://github.com/TsinHzl/kiro2cc-proxy/pull/35), [#33](https://github.com/TsinHzl/kiro2cc-proxy/pull/33)
 - [xhsngdsan](https://github.com/xhsngdsan)
 - [zbjincheng](https://github.com/zbjincheng) — [#75](https://github.com/TsinHzl/kiro2cc-proxy/pull/75), [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
+- [legendtang](https://github.com/legendtang) — [#83](https://github.com/TsinHzl/kiro2cc-proxy/pull/83)
+- [Lijuan869](https://github.com/Lijuan869) — [#80](https://github.com/TsinHzl/kiro2cc-proxy/pull/80)
 
 **Thanks** — the following issues directly drove critical fixes:
 
@@ -1228,5 +1232,7 @@ Thanks to all the contributors of this project (in no particular order):
 - [RecordingTheSmile](https://github.com/RecordingTheSmile) — [#44](https://github.com/TsinHzl/kiro2cc-proxy/issues/44)
 - [zbjincheng](https://github.com/zbjincheng) — [#70](https://github.com/TsinHzl/kiro2cc-proxy/issues/70), [#59](https://github.com/TsinHzl/kiro2cc-proxy/issues/59)
 - [tokenflows-org](https://github.com/tokenflows-org) — [#74](https://github.com/TsinHzl/kiro2cc-proxy/issues/74)
+- [lqzhgood](https://github.com/lqzhgood) — [#71](https://github.com/TsinHzl/kiro2cc-proxy/issues/71)
+- [Carmenzr](https://github.com/Carmenzr) — [#78](https://github.com/TsinHzl/kiro2cc-proxy/issues/78)
 
 > Thanks to everyone who has filed issues, shared feedback, and joined the discussions — you keep making this project better.

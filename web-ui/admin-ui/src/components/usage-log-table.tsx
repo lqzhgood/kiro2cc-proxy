@@ -2,7 +2,7 @@
 import { useTranslation } from 'react-i18next'
 import { Brain, DatabaseZap, Loader2, SearchX } from 'lucide-react'
 import { CELL, ROW_HOVER, TH_BASE } from '@/components/table-kit'
-import { formatDateTime, formatTokenCount } from '@/lib/locale'
+import { formatTokenCount } from '@/lib/locale'
 import type { GeoInfo } from '@/hooks/use-ip-geo'
 import type { UsageRecord } from '@/types/api'
 
@@ -127,6 +127,12 @@ function durationTone(ms: number, fastMs: number, slowMs: number): string {
 /** 徽章胶囊统一样式：细边框占宽度、小号加粗字号 */
 const BADGE_CLS = 'rounded-[4px] border border-transparent px-1 text-[9.5px] font-semibold'
 
+/** 入口协议徽章底色：Anthropic 走中性，OpenAI 走品牌色以在行内可快速区分 */
+const PROTOCOL_TONE: Record<NonNullable<UsageRecord['protocol']>, string> = {
+  anthropic: 'bg-surface-3 text-ink-2',
+  openai: 'bg-brand-soft text-brand',
+}
+
 /** 「用时」单元格：流式双徽章（首字/耗时），非流式仅耗时，缺数据以 — 占位保证列宽稳定 */
 export function DurationCell({ record }: { record: UsageRecord }) {
   const { t } = useTranslation()
@@ -182,6 +188,24 @@ export function OutcomeCell({ record }: { record: UsageRecord }) {
     return <span className={`${BADGE_CLS} bg-surface-3 text-ink-2`}>{t('common.outcomeClientAborted')}</span>
   }
   return <span className={`${BADGE_CLS} bg-ok-soft text-ok`}>{t('common.outcomeCompleted')}</span>
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function LogTime({ iso }: { iso: string }) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return <span className="text-ink-3">—</span>
+
+  return (
+    <time dateTime={iso} className="flex flex-col items-start gap-0.5 whitespace-nowrap tabular-nums leading-tight">
+      <span className="text-[12.5px] font-semibold text-ink">
+        {`${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`}
+      </span>
+      <span className="text-[10.5px] text-ink-3">
+        {`${date.getFullYear()}/${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`}
+      </span>
+    </time>
+  )
 }
 
 const LOG_COLS: { labelKey: string; num?: boolean }[] = [
@@ -240,8 +264,8 @@ export function UsageLogTable({
             const billed = record.outcome == null
             return (
               <tr key={`${record.createdAt}-${record.model}-${idx}`} className={ROW_HOVER}>
-                <td className={`${CELL} whitespace-nowrap text-[11.5px] text-ink-2`}>
-                  {formatDateTime(record.createdAt)}
+                <td className={CELL}>
+                  <LogTime iso={record.createdAt} />
                 </td>
                 <td className={`${CELL} whitespace-nowrap text-[11.5px] text-ink-2`}>
                   {record.clientIp ? (
@@ -275,8 +299,17 @@ export function UsageLogTable({
                 <td className={`${CELL} text-[11.5px]`}>
                   <div className="flex flex-col items-start gap-px">
                     <span className={`font-mono ${getModelColor(record.model)}`}>{record.model}</span>
-                    {(record.isStream != null || record.effort) && (
+                    {(record.isStream != null || record.effort || record.protocol) && (
                       <div className="flex items-center gap-1">
+                        {record.protocol && (
+                          <span
+                            className={`${BADGE_CLS} py-px leading-tight ${PROTOCOL_TONE[record.protocol]}`}
+                          >
+                            {record.protocol === 'openai'
+                              ? t('common.protocolOpenai')
+                              : t('common.protocolAnthropic')}
+                          </span>
+                        )}
                         {record.isStream != null && (
                           <span
                             className={`${BADGE_CLS} py-px leading-tight ${

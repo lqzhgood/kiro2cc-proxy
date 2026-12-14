@@ -2,10 +2,10 @@
 //! /v1/messages 端点主函数：接收 Anthropic 请求、直通流式转发至 Kiro，并提供请求体调试转储（dump_kiro_request_body）。
 
 use crate::anthropic::converter::{
-    ConversionError, additional_fields_skipped, convert_request, is_gpt_model, is_luna_model,
+    ConversionError, additional_fields_skipped, is_gpt_model, is_luna_model,
 };
 use crate::anthropic::middleware::{ApiKeyContext, AppState};
-use crate::anthropic::types::ErrorResponse;
+use crate::anthropic::types::{ApiProtocol, ErrorResponse};
 
 use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::token;
@@ -38,6 +38,19 @@ pub async fn post_messages(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Response {
+    post_messages_inner(state, identity, addr, headers, body, ApiProtocol::Anthropic).await
+}
+
+/// `post_messages` 的共享实现：Anthropic 端点传 [`ApiProtocol::Anthropic`]，OpenAI 兼容层
+/// 翻译后以 [`ApiProtocol::OpenAi`] 调用，协议仅随用量记录入库，不影响请求内容。
+pub(crate) async fn post_messages_inner(
+    state: AppState,
+    identity: Option<Extension<ApiKeyContext>>,
+    addr: std::net::SocketAddr,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+    protocol: ApiProtocol,
+) -> Response {
     let mut payload = match parse_messages_request(&body) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -66,13 +79,18 @@ pub async fn post_messages(
         message_count = %payload.messages.len(),
         "Received POST /v1/messages request"
     );
-    log_small_request_fingerprint(&payload, &headers);
-
     // 记录 RPM（全局 + per-API-Key）
     if let Some(rpm_tracker) = &state.rpm_tracker {
         let api_key_id = identity.as_ref().map(|ext| ext.0.id);
         rpm_tracker.record_request(api_key_id);
     }
+
+    if protocol == ApiProtocol::Anthropic
+        && let Err(e) = super::helpers::apply_preset(&mut payload.system, &mut payload.messages)
+    {
+        return e.into_response();
+    }
+    log_small_request_fingerprint(&payload, &headers);
 
     let bound_ids: Vec<u64> = identity
         .as_ref()
@@ -120,7 +138,7 @@ pub async fn post_messages(
     }
 
     // 转换请求
-    let conversion_result = match convert_request(&payload) {
+    let conversion_result = match super::helpers::convert_messages(&payload) {
         Ok(result) => result,
         Err(e) => {
             let (error_type, message) = match &e {
@@ -210,6 +228,11 @@ pub async fn post_messages(
                 body.clone(),
                 tenant,
                 kiro_model,
+                if protocol == ApiProtocol::Anthropic {
+                    crate::model::system_prompts::active()
+                } else {
+                    None
+                },
             )
             .await
         }
@@ -217,13 +240,19 @@ pub async fn post_messages(
     };
 
     let fp_tracker = state.fingerprint_tracker.clone();
-    let fp_profile = fp_tracker.as_ref().map(|_| {
-        crate::cache::fingerprint::FingerprintTracker::build_profile_with_tools(
-            payload.system.as_deref(),
-            &payload.messages,
-            payload.tools.as_deref(),
+    // 仅在非流式且明确启用 fingerprint 时才构建画像；流式请求完全不使用 fp_profile，
+    // 此前无条件同步全量 canonicalize + SHA-256 + BPE 编码后直接丢弃（占预处理 35%+ CPU）
+    let fp_profile = if !payload.stream && fp_tracker.as_ref().is_some_and(|t| t.is_enabled()) {
+        Some(
+            crate::cache::fingerprint::FingerprintTracker::build_profile_with_tools(
+                payload.system.as_deref(),
+                &payload.messages,
+                payload.tools.as_deref(),
+            ),
         )
-    });
+    } else {
+        None
+    };
 
     // 估算"缓存前缀" token 数（system + tools + history 除最后一条 user 外的全部）
     // 必须在 count_all_tokens 消费 payload 之前先借用计算（口径与门控见 helpers::estimate_prefix_tokens）
@@ -247,39 +276,42 @@ pub async fn post_messages(
         payload.tools.as_ref().is_some_and(|t| !t.is_empty()),
         json_schema_requested,
     );
-    // 每请求仅此一条 thinking 状态日志（流式 token 转发阶段不再输出）。
-    // 双维度区分"客户端请求"与"实际生效"：
-    // - 请求：客户端是否携带 thinking（enabled/adaptive），未携带 = 关闭
-    // - 生效：请求开启且模型实际支持注入。判定顺序与真实生效链路一致：
-    //   luna 强制关闭（resolve_thinking_enabled）→ GPT 系走 reasoning.effort →
-    //   4.5 代际 / 第三方模型整体跳过字段（additional_fields_skipped）。
-    //   注意必须用 map_model 归一化后的规范名判定——payload.model 是客户端
-    //   原始名（如别名 "glm-4.6"），直接传谓词会判不准。
+    // 这里只记录客户端请求对应的控制路径，不代表账号裁决后的最终生效状态。
+    // 用规范模型名判断别名；文本回退仍由 provider 按实际选中账号保留或剥离。
     let requested = payload
         .thinking
         .as_ref()
         .map(|t| t.is_enabled())
         .unwrap_or(false);
-    let effective = if !requested {
-        "关闭"
-    } else if is_luna_model(&payload.model) {
-        "不生效(luna不支持)"
-    } else if is_gpt_model(&payload.model) {
-        "不生效(GPT系走reasoning.effort)"
-    } else {
-        let mapped = crate::anthropic::converter::map_model(&payload.model)
-            .unwrap_or_else(|| payload.model.clone());
-        if additional_fields_skipped(&mapped) {
-            "不生效(模型不支持该字段)"
+    let mapped = crate::anthropic::converter::map_model(&payload.model)
+        .unwrap_or_else(|| payload.model.clone());
+    let control = if !requested {
+        "客户端未请求"
+    } else if is_luna_model(&mapped) {
+        "无 thinking 控制(luna不支持)"
+    } else if payload.thinking.as_ref().is_some_and(|t| {
+        t.thinking_type == "enabled"
+            || (t.thinking_type == "adaptive"
+                && mapped.starts_with("claude-")
+                && additional_fields_skipped(&mapped))
+    }) {
+        if is_gpt_model(&mapped) {
+            "文本标签 + reasoning.effort"
         } else {
-            "开启"
+            "文本标签"
         }
+    } else if is_gpt_model(&mapped) {
+        "reasoning.effort"
+    } else if additional_fields_skipped(&mapped) {
+        "无 thinking 控制(无原生字段或文本回退)"
+    } else {
+        "原生字段"
     };
     tracing::info!(
         model = %payload.model,
         request = if requested { "开启" } else { "关闭" },
-        effective,
-        "[THINKING] 深度思考状态"
+        control,
+        "[THINKING] 深度思考控制路径（账号裁决前）"
     );
     let input_tokens = token::count_all_tokens_with_prefix(
         payload.model.clone(),
@@ -334,6 +366,7 @@ pub async fn post_messages(
             cache_accounting,
             conversation_id,
             credits_footer,
+            protocol,
         )
         .await
     } else {
@@ -360,6 +393,7 @@ pub async fn post_messages(
             user_agent,
             cache_accounting,
             conversation_id,
+            protocol,
         )
         .await
     }

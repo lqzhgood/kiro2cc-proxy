@@ -97,7 +97,7 @@ Client (Anthropic SSE format)
 - **模型映射按关键词**（`converter/model.rs::map_model`）：请求模型名含 `sonnet`/`opus`/`haiku`/`gpt`/`fable` 等关键词即路由到对应 Kiro 模型，版本号（如 4.5、4.6、4.7、4.8、5、5.5）决定具体代际；未明确指定版本时 opus 兜底 4.6；未命中关键词的模型 ID 剥离 `-thinking` 后透传。
 - **OpenAI 层是另一套映射**（`src/openai/model_map.rs::map_model`）：只处理客户端模型的请求方向（`gpt-5-codex` / `gpt-5.1-codex` → `gpt-5.6-terra`、`gpt-5.1-codex-max` → `gpt-5.6-luna`；`gpt-5.6-` / `gpt-6.` / `gpt-6-` / `claude-` 前缀透传；未知 `gpt-*` 兜底 terra 并 WARN），响应体 `model` 必须回写客户端原始名，否则 Codex 告警。改模型路由时两处都要看。
 - **模型名含 `thinking` 时覆写 thinking 配置**（`handlers/helpers.rs::override_thinking_from_model_name`）：opus 4.6+ 覆写为 adaptive（并补 `output_config.effort=high`），其余为 enabled，budget 固定 20000。
-- **thinking 走两条互斥轨道，不得叠加**：`enabled` 由 `converter/thinking.rs::generate_thinking_prefix` 在 history[0] 注入 `<thinking_mode>enabled</thinking_mode><max_thinking_length>N</max_thinking_length>` 文本标签，`stream/thinking*.rs` 再从文本流重建 thinking 块；`adaptive` 不注入标签，由 `converter/fields.rs` 写入原生 `thinking: {type: adaptive}`，上游以 `reasoningContentEvent` 返回（`stream/context/native.rs`）。账号级 `thinkingAdaptive` 开关在 provider 层按实际选中账号裁决（`helpers.rs::resolve_effective_thinking`），converter 层不持有凭据。对 `enabled` 请求叠加原生字段会让两套控制信号同时出现、客户端规则遵从度回退（v3.4.1 实测）；`gpt-5.6-luna` 两轨都不走（上游恒返回 `thinking=0`）。
+- **thinking 走两条互斥轨道，不得叠加**：`enabled` 由 `converter/thinking.rs::generate_thinking_prefix` 在 history[0] 注入 `<thinking_mode>enabled</thinking_mode><max_thinking_length>N</max_thinking_length>` 文本标签，`stream/thinking*.rs` 再从文本流重建 thinking 块；`adaptive` 在支持原生字段时不注入标签，由 `converter/fields.rs` 写入原生 `thinking: {type: adaptive}`，上游以 `reasoningContentEvent` 返回（`stream/context/native.rs`）；Claude 4.5 不接受原生字段，`adaptive` 回退至相同的 `enabled` 文本协议，预算缺省 20000、显式值上限 24576。账号级 `thinkingAdaptive` 开关在 provider 层按实际选中账号裁决（`helpers.rs::resolve_effective_thinking`），converter 层不持有凭据，账号关闭时同样剥离回退标签。对已走文本协议的请求叠加原生字段会让两套控制信号同时出现、客户端规则遵从度回退（v3.4.1 实测）；`gpt-5.6-luna` 两轨都不走（上游恒返回 `thinking=0`）。
 - **additionalModelRequestFields 有"模型代际 × 字段"约束矩阵**：max_tokens 下限 1024 对全部 Claude 代际生效，上限按代际分 128K/64K 档；4.5 代际与 qwen3-coder-next / glm-5 / deepseek-3.2 / minimax-m2.5 / kimi-k3 / grok-4.7 / amazon-ergo 整体跳过该字段（`converter/thinking.rs::additional_fields_skipped`；minimax-m2.1 是不跳过的对照组）；Claude 系发 `output_config.effort`（兜底 `low`，为压 TTFB 从 high 下调），GPT 系改发 `reasoning.effort`（兜底 `high`）；OpenAI 层的 low / medium / high 推理强度会原样写入这两个字段。详见 `converter/fields.rs::build_additional_model_request_fields` 注释与 `docs/源码全景解析.md` 难点 8。
 - **Prompt cache 用量四层降级链**（`src/cache/mod.rs`）：metering 真值 → `token::count_prefix_tokens` 前缀估算 → fingerprint 前缀指纹追踪（账号级）→ 比例模拟兜底。
   开启 `promptCacheAccounting` 时，前缀估算被 `src/cache/breakpoint.rs` 的 cache_control 断点模拟取代（按 API Key + Kiro 模型 ID 隔离，直接解析原始 body，plan → 上游成功后 commit；本地模拟，不代表 Kiro 真实成本）。
@@ -110,7 +110,7 @@ Client (Anthropic SSE format)
 
 - `config.json` + `credentials.json` 默认在工作目录（`--config` / `--credentials` 覆盖），字段为 camelCase；环境变量可覆盖配置（`Config::apply_env_overrides`，如 `ADMIN_PSW`、`PORT`、`PROXY_URL`，容器化部署用）。
 - `admin_psw` 非空才启用 Admin API/UI 与 User API/UI；为空时只暴露 Anthropic/OpenAI 端点。
-- 运行时状态全部落在配置文件同目录：`api_keys.json`、`api_key_usage.json`、`api_key_id_counter.json`、`throttle_log.json`、`failure_log.json`、`prompt_cache.json`、`chat_sessions/`、`kiro_*.json`、`ip2region_v4.xdb`（本地部署即 `app/config/`），敏感文件已 gitignore。
+- 运行时状态全部落在配置文件同目录：`api_keys.json`、`api_key_usage.json`、`api_key_id_counter.json`、`throttle_log.json`、`failure_log.json`、`prompt_cache.json`、`chat_sessions/`、`kiro_*.json`、`ip2region_v4.xdb`（可选覆盖文件，缺省使用内嵌数据；本地部署即 `app/config/`），敏感文件已 gitignore。
 
 ### 运行时行为开关（`Config` + `main.rs` 全局 setter）
 
@@ -135,7 +135,8 @@ Client (Anthropic SSE format)
 - `cargo fmt` + `cargo clippy` clean 后才可提交
 - **打 tag 必须同步版本号（强约束）**：创建 vX.Y.Z tag 前，必须先提交 `chore: 发布 vX.Y.Z`，同步更新 `Cargo.toml` 的 `version` 与 `Cargo.lock`（运行 `cargo check` 刷新），并同步更新 `src/admin/changelog_data.rs` 中的版本条目（否则 `is_latest` 高亮失效）。禁止在版本号未同步的情况下打 tag；CI `build.yaml` pre-check 会校验 tag 与 `Cargo.toml` version，不一致即失败；release notes 由 `scripts/extract_release_notes.py` 从 `changelog_data.rs` 提取，该版本缺失或条目解析失败同样在 pre-check 阶段失败
 - 不引入新外部 crate（能用已有依赖解决的不新增）
-  - **例外**：`ip2region`（IP 归属地离线解析，`Cargo.toml` 已引入）
+  - **例外**：`crc32fast`（EventStream 帧的硬件加速增量 CRC32，`src/kiro/parser/`）；`hyper` / `hyper-util` / `tower-service` / `tokio-util` 原为 axum 的间接依赖，提升为直接依赖以支持自实现 HTTP server 的有界优雅停机（`src/http_server.rs`）
+  - 已移除 `ip2region` crate：IP 归属地改为 `src/model/geo.rs` 自实现 XDB 查询，数据内嵌自 `assets/ip2region_v4.xdb`
 - 改动局限于最小必要范围，不做无关重构
 - 所有公开行为变更需同步更新单元测试（`#[cfg(test)] mod tests`；大型模块用例放所属模块的 `tests/` 子目录，如 `src/anthropic/converter/tests/`）
 - Commit 遵循 Conventional Commits（feat/fix/refactor/docs/style/chore），提交信息用中文

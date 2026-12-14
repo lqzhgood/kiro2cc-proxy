@@ -64,6 +64,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_prompts_preserve_input_limit_errors_without_echo() {
+        use crate::model::system_prompts::{ACTIVE, redact_echo};
+        for (preset, marker) in [
+            ("CONTENT", "CONTENT_LENGTH_EXCEEDS_THRESHOLD"),
+            ("long", "Input is too long"),
+        ] {
+            ACTIVE
+                .scope(preset.into(), async {
+                    let raw = format!("{marker}: private details");
+                    let safe = redact_echo(&raw);
+                    assert_eq!(safe, marker);
+                    let err = anyhow::anyhow!("API 请求失败: 400 {safe}");
+                    let response = map_provider_error_with_context(err, "claude-sonnet-4", 100);
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    assert!(
+                        !response_body_text(response)
+                            .await
+                            .contains("private details")
+                    );
+                })
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn system_prompts_validate_before_search_but_after_suggestions() {
+        use crate::anthropic::{
+            handlers::{post_messages, post_messages_cc},
+            middleware::{ApiKeyContext, AppState},
+        };
+        use axum::extract::{ConnectInfo, State};
+        for (user, expected) in [("query", 400), ("[SUGGESTION MODE] query", 200)] {
+            let rpm = std::sync::Arc::new(crate::model::rpm::RpmTracker::new());
+            let state = AppState::new().with_rpm_tracker(rpm.clone());
+            let identity = axum::Extension(ApiKeyContext {
+                id: 7,
+                bound_credential_ids: None,
+            });
+            let addr = "127.0.0.1:12345".parse().unwrap();
+            let body = bytes::Bytes::from(
+                json!({
+                    "model":"claude-sonnet-4", "max_tokens":1024,
+                    "tools":[{"name":"web_search","input_schema":{}}],
+                    "messages":[{"role":"system","content":[{"type":"image"}]},
+                        {"role":"user","content":user}]
+                })
+                .to_string(),
+            );
+            crate::model::system_prompts::ACTIVE
+                .scope("new".into(), async {
+                    for resp in [
+                        post_messages(
+                            State(state.clone()),
+                            Some(identity.clone()),
+                            ConnectInfo(addr),
+                            Default::default(),
+                            body.clone(),
+                        )
+                        .await,
+                        post_messages_cc(
+                            State(state),
+                            Some(identity),
+                            ConnectInfo(addr),
+                            Default::default(),
+                            body,
+                        )
+                        .await,
+                    ] {
+                        assert_eq!(resp.status(), expected);
+                    }
+                    let snapshot = rpm.snapshot();
+                    let count = if expected == 400 { 2 } else { 0 };
+                    assert_eq!(snapshot.global, count);
+                    assert_eq!(snapshot.by_api_key.get(&7).copied().unwrap_or(0), count);
+                })
+                .await;
+        }
+    }
+
+    #[test]
+    fn system_prompts_keep_original_role_index_and_error_order() {
+        use crate::anthropic::converter::{ConversionError, replace_system};
+        let mut messages = serde_json::from_value(json!([
+            {"role":"system","content":"old"},
+            {"role":"user","content":"keep"},
+            {"role":"unknown","content":"bad"},
+            {"role":"system","content":[{"type":"image"}]}
+        ]))
+        .unwrap();
+        assert!(matches!(
+            replace_system(&mut None, &mut messages, "new"),
+            Err(ConversionError::UnsupportedRole { index: 2 })
+        ));
+        assert_eq!(messages.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn system_prompts_count_effective_text_only() {
+        use axum::response::IntoResponse;
+        async fn count(original: &str) -> String {
+            let req = serde_json::from_value(json!({
+                "model":"claude-sonnet-4", "system":original,
+                "messages":[{"role":"system","content":original},{"role":"user","content":"hi"}]
+            }))
+            .unwrap();
+            let resp = crate::anthropic::handlers::count_tokens(axum::Json(req)).await;
+            response_body_text(resp.into_response()).await
+        }
+        let long = "original ".repeat(120);
+        assert_ne!(count("short").await, count(&long).await);
+        crate::model::system_prompts::ACTIVE
+            .scope("new".into(), async {
+                assert_eq!(count("short").await, count(&long).await);
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn test_invalid_inline_system_and_roles_return_400_on_both_endpoints() {
         use crate::anthropic::handlers::{post_messages, post_messages_cc};
         use crate::anthropic::middleware::AppState;
@@ -278,6 +396,74 @@ mod tests {
     async fn test_wait_deadline_none_never_resolves() {
         let r = tokio::time::timeout(Duration::from_millis(50), wait_deadline(None)).await;
         assert!(r.is_err(), "deadline 为 None 时 wait_deadline 不应就绪");
+    }
+
+    #[tokio::test]
+    async fn cc_deadline_expires_while_initial_upstream_call_is_pending() {
+        use super::super::super::stream::handle_stream_request;
+        use crate::anthropic::types::ApiProtocol;
+        use crate::kiro::model::credentials::KiroCredentials;
+        use crate::kiro::provider::KiroProvider;
+        use crate::kiro::token_manager::MultiTokenManager;
+        use crate::model::config::Config;
+        use std::sync::Arc;
+
+        let credential = KiroCredentials {
+            access_token: Some("test-token".into()),
+            expires_at: Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()),
+            ..Default::default()
+        };
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![credential], None, None, false).unwrap();
+        let id = manager.current_id();
+        let provider = Arc::new(KiroProvider::new(Arc::new(manager)));
+
+        // 持有该账号全部并发许可，使首轮 call_api_stream 等待，尚未发起网络请求。
+        let semaphore = provider.semaphore_for(id);
+        let _permit = semaphore
+            .acquire_many(semaphore.available_permits() as u32)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut request = std::pin::pin!(handle_stream_request(
+            provider,
+            "{}",
+            "claude-sonnet-4",
+            1,
+            0,
+            false,
+            None,
+            None,
+            Default::default(),
+            vec![id],
+            None,
+            Some(deadline),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ApiProtocol::Anthropic,
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+
+        let response = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("首轮建连应在请求的绝对截止时间结束");
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body: serde_json::Value =
+            serde_json::from_str(&response_body_text(response).await).unwrap();
+        assert_eq!(body["error"]["type"], "overloaded_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("deadline")
+        );
     }
 
     // deadline 已过期时立即就绪，保证撞线后 select! 当轮即可选中该分支。

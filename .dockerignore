@@ -49,6 +49,7 @@ Thumbs.db
 .env.*
 config.json
 credentials.json
+**/system_prompt_presets.json
 
 # Docker files
 Dockerfile

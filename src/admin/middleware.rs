@@ -37,6 +37,7 @@ pub struct AdminState {
     pub service: Arc<AdminService>,
     /// API Key 管理器（可选）
     pub api_key_manager: Option<Arc<ApiKeyManager>>,
+    pub system_prompts: Option<Arc<crate::model::system_prompts::PromptStore>>,
     /// 用量追踪器（可选）
     pub usage_tracker: Option<Arc<UsageTracker>>,
     /// RPM 追踪器（可选）
@@ -49,6 +50,7 @@ pub struct AdminState {
     pub chat_session_store: Option<Arc<ChatSessionStore>>,
     /// 日志捕获器（可选）
     pub log_capture: Option<Arc<LogCapture>>,
+    pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     /// 配置文件路径（用于持久化修改）
     pub config_path: Option<PathBuf>,
     /// IP 归属地解析器（可选）
@@ -70,12 +72,14 @@ impl AdminState {
             admin_psw,
             service: Arc::new(service),
             api_key_manager: None,
+            system_prompts: None,
             usage_tracker: None,
             rpm_tracker: None,
             throttle_log_store: None,
             failure_log_store: None,
             chat_session_store: None,
             log_capture: None,
+            shutdown: None,
             config_path: None,
             geo_resolver: None,
             suggestion_mode: None,
@@ -110,6 +114,11 @@ impl AdminState {
         self
     }
 
+    pub fn with_config_lock(mut self, lock: Arc<parking_lot::Mutex<()>>) -> Self {
+        self.persist_lock = lock;
+        self
+    }
+
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = Some(path);
         self
@@ -117,6 +126,11 @@ impl AdminState {
 
     pub fn with_chat_session_store(mut self, store: Arc<ChatSessionStore>) -> Self {
         self.chat_session_store = Some(store);
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
         self
     }
 

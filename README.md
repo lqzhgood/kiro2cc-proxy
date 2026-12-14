@@ -129,7 +129,7 @@ EOF
 
 ### 第四步：填入 Kiro 账号
 
-- 方式一（推荐）：启动服务后打开 `http://127.0.0.1:8080/admin`，在账号管理页点击「登录」，选择 **Social 登录（Google / GitHub）** 或 **设备码登录（AWS Builder ID / Enterprise）**，按提示完成浏览器授权即可自动添加账号。无需安装任何额外工具，也不用复制 token。
+- 方式一（推荐）：启动服务后打开 `http://127.0.0.1:8080/admin`，在账号管理页点击「添加账号」，选择 **Social 登录（Google / GitHub）** 或 **设备码登录（AWS Builder ID / Enterprise）**，按提示完成浏览器授权即可自动添加账号。无需安装任何额外工具，也不用复制 token。
 - 方式二：使用「KAM 导入账号」粘贴或拖入 KAM 导出的 JSON（适合已有 KAM 账号文件或批量迁移）。
 - 方式三：直接创建 `credentials.json`，格式见 [credentials.json 格式](#credentialsjson-格式)。
 
@@ -253,10 +253,10 @@ Region [默认: us-east-1]:
 
 ### 第五步：填入 Kiro 账号
 
-服务启动后，打开管理面板 `http://127.0.0.1:5678/admin`，在账号管理页面点击「登录」完成账号授权（**推荐**）：
+服务启动后，打开管理面板 `http://127.0.0.1:5678/admin`，在账号管理页面点击「添加账号」完成账号授权（**推荐**）：
 
-- **Social 登录（Google / GitHub）**：点击「登录」→「Social 登录」，浏览器打开 Kiro 授权页；完成登录后浏览器会跳到一个 `127.0.0.1:3128` 的地址（打不开属正常），把地址栏完整 URL 粘贴回弹窗即可。
-- **设备码登录（AWS Builder ID / Enterprise）**：点击「登录」→「设备码登录」，选择类型后获取设备码，在打开的页面中确认授权，弹窗会自动轮询直到完成。
+- **Social 登录（Google / GitHub）**：点击「添加账号」→「Social 登录」，浏览器打开 Kiro 授权页；完成登录后浏览器会跳到一个 `127.0.0.1:3128` 的地址（打不开属正常），把地址栏完整 URL 粘贴回弹窗即可。
+- **设备码登录（AWS Builder ID / Enterprise）**：点击「添加账号」→「设备码登录」，选择类型后获取设备码，在打开的页面中确认授权，弹窗会自动轮询直到完成。
 
 也可以点击「KAM导入账号」导入 KAM 导出 JSON（兼容单账号与多账号，支持粘贴或拖入文件；账号先以禁用状态创建并自动验活）。
 
@@ -361,10 +361,10 @@ Region [默认: us-east-1]:
 
 ### 第五步：填入 Kiro 账号
 
-服务启动后，打开管理面板 `http://127.0.0.1:5678/admin`，在账号管理页面点击「登录」完成账号授权（**推荐**）：
+服务启动后，打开管理面板 `http://127.0.0.1:5678/admin`，在账号管理页面点击「添加账号」完成账号授权（**推荐**）：
 
-- **Social 登录（Google / GitHub）**：点击「登录」→「Social 登录」，浏览器打开 Kiro 授权页；完成登录后浏览器会跳到一个 `127.0.0.1:3128` 的地址（打不开属正常），把地址栏完整 URL 粘贴回弹窗即可。
-- **设备码登录（AWS Builder ID / Enterprise）**：点击「登录」→「设备码登录」，选择类型后获取设备码，在打开的页面中确认授权，弹窗会自动轮询直到完成。
+- **Social 登录（Google / GitHub）**：点击「添加账号」→「Social 登录」，浏览器打开 Kiro 授权页；完成登录后浏览器会跳到一个 `127.0.0.1:3128` 的地址（打不开属正常），把地址栏完整 URL 粘贴回弹窗即可。
+- **设备码登录（AWS Builder ID / Enterprise）**：点击「添加账号」→「设备码登录」，选择类型后获取设备码，在打开的页面中确认授权，弹窗会自动轮询直到完成。
 
 也可以点击「KAM导入账号」导入 KAM 导出 JSON（兼容单账号与多账号，支持粘贴或拖入文件；账号先以禁用状态创建并自动验活）。
 
@@ -584,12 +584,12 @@ bash start_server.sh restart   # 重启
 
 ## 🔑 获取 Kiro 账号
 
-### 方式一：通过「登录」功能直接授权（推荐）
+### 方式一：通过「添加账号」功能直接授权（推荐）
 
 这是最简短的路径，不需要安装 Kiro IDE 或 KAM，也不需要复制任何 token：
 
 1. 打开管理面板并输入 `adminPsw` 登录
-2. 进入账号管理页面，点击工具栏的「登录」按钮
+2. 进入账号管理页面，点击工具栏的「添加账号」按钮
 3. 按账号类型选择：
    - **Social 登录（Google / GitHub）**：在打开的 Kiro 授权页完成登录；浏览器随后跳到 `http://127.0.0.1:3128/oauth/callback?code=...&state=...`（**页面打不开是正常的**），把地址栏里的完整 URL 粘贴到弹窗输入框，点击「完成登录」
    - **设备码登录（AWS Builder ID / Enterprise）**：选择类型（Enterprise 需填 Start URL 与 Region）后点击「获取设备码」，在自动打开的页面确认设备码对应的授权；弹窗会按上游给定的间隔自动轮询，完成后账号自动加入
@@ -599,7 +599,7 @@ bash start_server.sh restart   # 重启
 
 ### 方式二：从 Kiro Account Manager 导出到管理面板导入
 
-> 适合已有 KAM 导出文件、或需要一次性迁移大量账号的场景。日常单个账号添加建议优先用上面的「登录」功能。
+> 适合已有 KAM 导出文件、或需要一次性迁移大量账号的场景。日常单个账号添加建议优先用上面的「添加账号」功能。
 
 **第一步：从 Kiro Account Manager 导出账号 JSON**
 
@@ -1084,6 +1084,7 @@ Authorization: Bearer your-api-key
 - 调整账号优先级
 - 查看各账号余额
 - 重置账号失败状态
+- 「设置 → 系统提示词 → 管理提示词」：保存多套预设，为每把 API Key 选择一套，或选「默认」保留客户端原文。Claude Code 和 Codex 的终端及可识别的官方编辑器共用选择，其他客户端不变。自定义预设完全替换客户端系统指令，下一次请求生效。**请勿填写密钥等秘密，远程计数服务和完整请求转储可能包含预设正文。** 详见[使用指南](docs/使用指南.md#系统提示词预设)。
 - 「使用文档」页面：客户端配置生成（Claude Code / Codex CLI / OpenAI SDK / CC Switch 一键导入）、接口参考与排障指南（选中 API Key 后自动填充示例）
 
 **Admin API**（需要 `x-api-key` 或 `Authorization: Bearer` 认证）：
@@ -1091,6 +1092,7 @@ Authorization: Bearer your-api-key
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/api/admin/credentials` | GET | 获取所有账号 |
+| `/api/admin/system-prompt-presets` | GET / POST | 查询预设及绑定 / 新建、编辑、删除或按 Key 绑定（解绑传 `presetId: null`） |
 | `/api/admin/credentials` | POST | 添加账号 |
 | `/api/admin/credentials/:id` | DELETE | 删除账号 |
 | `/api/admin/credentials/:id/balance` | GET | 查询余额 |
@@ -1245,11 +1247,13 @@ MIT
 感谢所有为本项目做出贡献的开发者（排名不分先后）：
 
 - [jayus71](https://github.com/jayus71) — [#53](https://github.com/TsinHzl/kiro2cc-proxy/pull/53)
-- [fhy12130-afk](https://github.com/fhy12130-afk) — [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
+- [fhy12130-afk](https://github.com/fhy12130-afk) — [#82](https://github.com/TsinHzl/kiro2cc-proxy/pull/82), [#72](https://github.com/TsinHzl/kiro2cc-proxy/pull/72), [#50](https://github.com/TsinHzl/kiro2cc-proxy/pull/50)
 - [kosuke-zhang](https://github.com/kosuke-zhang) — [#28](https://github.com/TsinHzl/kiro2cc-proxy/pull/28)
 - [lqzhgood](https://github.com/lqzhgood) — [#37](https://github.com/TsinHzl/kiro2cc-proxy/pull/37), [#35](https://github.com/TsinHzl/kiro2cc-proxy/pull/35), [#33](https://github.com/TsinHzl/kiro2cc-proxy/pull/33)
 - [xhsngdsan](https://github.com/xhsngdsan)
 - [zbjincheng](https://github.com/zbjincheng) — [#75](https://github.com/TsinHzl/kiro2cc-proxy/pull/75), [#41](https://github.com/TsinHzl/kiro2cc-proxy/pull/41)
+- [legendtang](https://github.com/legendtang) — [#83](https://github.com/TsinHzl/kiro2cc-proxy/pull/83)
+- [Lijuan869](https://github.com/Lijuan869) — [#80](https://github.com/TsinHzl/kiro2cc-proxy/pull/80)
 
 **致谢**——以下 Issue 直接推动了关键修复：
 
@@ -1263,5 +1267,7 @@ MIT
 - [RecordingTheSmile](https://github.com/RecordingTheSmile) — [#44](https://github.com/TsinHzl/kiro2cc-proxy/issues/44)
 - [zbjincheng](https://github.com/zbjincheng) — [#70](https://github.com/TsinHzl/kiro2cc-proxy/issues/70), [#59](https://github.com/TsinHzl/kiro2cc-proxy/issues/59)
 - [tokenflows-org](https://github.com/tokenflows-org) — [#74](https://github.com/TsinHzl/kiro2cc-proxy/issues/74)
+- [lqzhgood](https://github.com/lqzhgood) — [#71](https://github.com/TsinHzl/kiro2cc-proxy/issues/71)
+- [Carmenzr](https://github.com/Carmenzr) — [#78](https://github.com/TsinHzl/kiro2cc-proxy/issues/78)
 
 > 感谢每一位提交 Issue、反馈建议和参与讨论的用户，是你们让这个项目不断完善。

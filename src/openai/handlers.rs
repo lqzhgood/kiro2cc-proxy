@@ -21,7 +21,7 @@ use axum::{Extension, Json};
 use futures::StreamExt;
 use serde_json::{Value, json};
 
-use crate::anthropic::handlers::post_messages;
+use crate::anthropic::handlers::post_messages_inner;
 use crate::anthropic::middleware::{ApiKeyContext, AppState};
 
 use super::chat_request;
@@ -57,6 +57,19 @@ impl StreamConverter for ResponsesStreamConverter {
     }
 }
 
+fn apply_system_preset(body: &mut Value, is_compaction: bool) {
+    let Some(text) = crate::model::system_prompts::active() else {
+        return;
+    };
+    let mut system = Vec::new();
+    if is_compaction {
+        // Responses 转换器将代理生成的压缩指令放在首位。
+        system.push(body["system"][0].take());
+    }
+    system.push(json!({"type":"text", "text":text}));
+    body["system"] = Value::Array(system);
+}
+
 /// `POST /v1/chat/completions` — OpenAI Chat Completions 协议
 pub(crate) async fn post_chat_completions(
     State(state): State<AppState>,
@@ -70,7 +83,7 @@ pub(crate) async fn post_chat_completions(
         Err(response) => return *response,
     };
 
-    let converted = match chat_request::convert(&incoming) {
+    let mut converted = match chat_request::convert(&incoming) {
         Ok(c) => c,
         Err(msg) => {
             return error::error_response(
@@ -89,6 +102,7 @@ pub(crate) async fn post_chat_completions(
     );
 
     let client_model = converted.client_model;
+    apply_system_preset(&mut converted.anthropic_body, false);
     let include_usage = converted.include_usage;
     let converter_model = client_model.clone();
     let structured_output = super::is_structured_output_format(incoming.get("response_format"));
@@ -120,7 +134,7 @@ pub(crate) async fn post_responses(
         Err(response) => return *response,
     };
 
-    let converted = match responses_request::convert(&incoming) {
+    let mut converted = match responses_request::convert(&incoming) {
         Ok(c) => c,
         Err(msg) => {
             // 有状态请求（previous_response_id）在这里就被拒，不产生任何上游请求
@@ -148,6 +162,7 @@ pub(crate) async fn post_responses(
     let namespaced_tools = converted.namespaced_tools;
     let stream_namespaced_tools = namespaced_tools.clone();
     let is_compaction = converted.is_compaction;
+    apply_system_preset(&mut converted.anthropic_body, is_compaction);
     let structured_output =
         super::is_structured_output_format(incoming.get("text").and_then(|t| t.get("format")));
     forward_and_wrap(
@@ -230,7 +245,7 @@ async fn forward_and_wrap(
         identity,
         addr,
         headers,
-        &anthropic_body,
+        anthropic_body,
         structured_output,
     )
     .await;
@@ -266,25 +281,21 @@ async fn forward_and_wrap(
     }
 }
 
-/// 把 Anthropic 请求体交给下游 handler
+/// 把 Anthropic 请求体交给下游 handler（按值接管 `anthropic_body` 消除整包深拷贝）
 fn forward_to_anthropic(
     state: AppState,
     identity: Option<Extension<ApiKeyContext>>,
     addr: SocketAddr,
     headers: HeaderMap,
-    anthropic_body: &Value,
+    mut anthropic_body: Value,
     structured_output: bool,
 ) -> impl std::future::Future<Output = Response> + use<> {
-    // OpenAI 协议是自动前缀缓存：断点记账开启时补顶层自动缓存标记（见 ensure_auto_cache_control）
-    // 只有开启时才需要可变副本；默认关闭路径不做整包深拷贝
+    // OpenAI 协议是自动前缀缓存：断点记账开启时原地补顶层自动缓存标记（零克隆）
+    if state.breakpoint_cache.is_some() {
+        crate::cache::breakpoint::ensure_auto_cache_control(&mut anthropic_body);
+    }
     // Value 一定可序列化，unwrap_or_default 只为避免 panic 路径
-    let bytes = if state.breakpoint_cache.is_some() {
-        let mut owned = anthropic_body.clone();
-        crate::cache::breakpoint::ensure_auto_cache_control(&mut owned);
-        Bytes::from(serde_json::to_vec(&owned).unwrap_or_default())
-    } else {
-        Bytes::from(serde_json::to_vec(anthropic_body).unwrap_or_default())
-    };
+    let bytes = Bytes::from(serde_json::to_vec(&anthropic_body).unwrap_or_default());
     let mut headers = headers;
     if structured_output {
         // 结构化输出会被客户端直接解析 JSON，通知下游不要追加 credits 汇总行
@@ -293,7 +304,15 @@ fn forward_to_anthropic(
             header::HeaderValue::from_static("1"),
         );
     }
-    post_messages(State(state), identity, ConnectInfo(addr), headers, bytes)
+    // 协议显式传 OpenAi：下游仅据此把来源写进用量记录，请求内容不变
+    post_messages_inner(
+        state,
+        identity,
+        addr,
+        headers,
+        bytes,
+        crate::anthropic::types::ApiProtocol::OpenAi,
+    )
 }
 
 fn is_event_stream(headers: &HeaderMap) -> bool {
@@ -341,17 +360,36 @@ fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>
                 Some(Ok(chunk)) => {
                     let mut buf = String::new();
                     for item in parser.push(&chunk) {
-                        if let SseItem::Event { name, data } = item {
-                            for frame in converter.on_event(&name, &data) {
-                                buf.push_str(&frame);
-                            }
+                        let (frames, terminal) = match item {
+                            SseItem::Event { name, data } => (
+                                converter.on_event(&name, &data),
+                                matches!(name.as_str(), "error" | "message_stop"),
+                            ),
+                            SseItem::Done => (converter.finish(), true),
+                        };
+                        for frame in frames {
+                            buf.push_str(&frame);
                         }
-                        // SseItem::Done：Anthropic 侧不发，收到也无需转发
+                        if terminal {
+                            return Some((Ok(Bytes::from(buf)), None));
+                        }
                     }
                     if buf.is_empty() {
-                        // 本次 chunk 只含半帧或 ping，继续等下一块
+                        // 收到上游 ping 保活帧时透传 SSE 注释行，重置反代/客户端读超时，
+                        // 避免长思考期间被 Nginx / Cloudflare / ALB 误掐连接。
+                        if parser.take_ping_seen() {
+                            return Some((
+                                Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(
+                                    b": keep-alive\n\n",
+                                )),
+                                Some((ds, parser, converter)),
+                            ));
+                        }
+                        // 本次 chunk 只含半帧，继续等下一块
                         continue;
                     }
+                    // 已产生正常数据帧，清除累计 ping 标记
+                    let _ = parser.take_ping_seen();
                     return Some((
                         Ok::<Bytes, std::convert::Infallible>(Bytes::from(buf)),
                         Some((ds, parser, converter)),
@@ -403,4 +441,54 @@ fn stream_openai_response(body: Body, converter: Box<dyn StreamConverter + Send>
         .header(header::CONNECTION, "keep-alive")
         .body(Body::from_stream(out))
         .expect("构造 SSE 响应不会失败")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn system_prompts_replace_openai_instructions_not_tools_or_compaction() {
+        crate::model::system_prompts::ACTIVE.scope("preset".into(), async {
+            for stream in [true, false] {
+                let messages = json!([{"role":"system","content":"original"},
+                    {"role":"developer","content":"original"},{"role":"user","content":"hi"}]);
+                let mut chat = chat_request::convert(&json!({
+                    "model":"gpt-5.6-terra","stream":stream,"messages":messages
+                })).unwrap().anthropic_body;
+                apply_system_preset(&mut chat, false);
+                assert_eq!(chat["system"], json!([{"type":"text","text":"preset"}]));
+                for compact in [false, true] {
+                    let mut input = messages.as_array().unwrap().clone();
+                    input.push(json!({"type":"additional_tools","role":"developer",
+                        "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}));
+                    if compact { input.push(json!({"type":"compaction_trigger"})); }
+                    let converted = responses_request::convert(&json!({
+                        "model":"gpt-5.6-terra","stream":stream,"instructions":"original","input":input
+                    })).unwrap();
+                    let mut body = converted.anthropic_body;
+                    let first = body["system"][0].clone();
+                    apply_system_preset(&mut body, converted.is_compaction);
+                    assert_eq!(body["tools"][0]["name"], "lookup");
+                    assert!(!body.to_string().contains("original"));
+                    assert_eq!(body["system"].to_string().matches("preset").count(), 1);
+                    if compact { assert_eq!(body["system"][0], first); }
+                }
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn upstream_done_releases_body_and_ignores_late_frames() {
+        let body = Body::from(
+            "data: [DONE]\n\nevent: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"late\"}}\n\n",
+        );
+        let response =
+            stream_openai_response(body, Box::new(ChatStreamConverter::new("model", false)));
+        let wire = read_body(response.into_body()).await;
+        let text = std::str::from_utf8(&wire).unwrap();
+        assert_eq!(text.matches("[DONE]").count(), 1);
+        assert!(text.ends_with("data: [DONE]\n\n"));
+        assert!(!text.contains("late"));
+    }
 }

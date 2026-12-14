@@ -53,6 +53,33 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn system_prompts_protect_spawned_search_round_after_response() {
+        use crate::model::system_prompts::{ACTIVE, active, redact_echo};
+        let req = bridge_test_request(Some(vec![ws_tool_for_bridge(
+            Some("web_search_20250305"),
+            "web_search",
+            Some(3),
+        )]));
+        let conversion = converter_mod::convert_request(&req).unwrap();
+        let ctx = ACTIVE
+            .scope("first prompt".into(), async {
+                build_bridge_context(&conversion, None, vec![]).unwrap()
+            })
+            .await;
+        tokio::spawn(async move {
+            assert!(active().is_none());
+            ctx.with_preset(async {
+                assert_eq!(active().as_deref(), Some("first prompt"));
+                assert_eq!(redact_echo("first"), "[redacted]");
+            })
+            .await;
+            assert!(active().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn test_build_bridge_context_hit_constructs() {
         // 携带 web_search server tool → Some(BridgeContext)，字段取自 conversion_result
@@ -172,6 +199,31 @@ pub(crate) mod tests {
         );
         assert_eq!(ctx.finish_native_thinking().len(), 1);
         assert!(ctx.finish_native_thinking().is_empty());
+    }
+
+    #[test]
+    fn web_search_flushes_echo_prefix_before_tool_block() {
+        let mut ctx = StreamContext::new_with_thinking("test-model", 1, true);
+        ctx.generate_initial_events();
+        assert!(ctx.process_assistant_response("<").is_empty());
+        let mut bridge = Some(BridgeState::new(Some(1)));
+        let (consumed, events) = bridge_handle_event(
+            &mut ctx,
+            &mut bridge,
+            &tool_use_event("web_search", "tu", r#"{"query":"Q"}"#, true),
+        );
+        assert!(consumed);
+        let prefix = events
+            .iter()
+            .position(|e| e.data["delta"]["text"] == "<")
+            .unwrap();
+        let tool = events
+            .iter()
+            .position(|e| e.data["content_block"]["type"] == "server_tool_use")
+            .unwrap();
+        assert!(prefix < tool);
+        assert_eq!(ctx.output_full_text, r#"<{"query":"Q"}"#);
+        assert_eq!(ctx.visible_full_text, ctx.output_full_text);
     }
 
     #[test]
@@ -349,6 +401,7 @@ pub(crate) mod tests {
             Message::assistant("历史助手回复"),
         ];
         BridgeContext {
+            preset: None,
             conversation_state: state,
             profile_arn: Some("arn:test".to_string()),
             additional_model_request_fields: Some(serde_json::json!({"max_tokens": 1024})),

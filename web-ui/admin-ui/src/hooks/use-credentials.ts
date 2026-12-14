@@ -573,10 +573,12 @@ export function useSetAuthKeys() {
 
 // ============ 支持的模型 Hooks ============
 
-export function useModels() {
+/** `enabled=false` 时不发请求（「使用密钥」弹窗仅在 OpenCode 标签可见时才需要模型清单） */
+export function useModels(enabled = true) {
   return useQuery({
     queryKey: ['models'],
     queryFn: getModels,
+    enabled,
   })
 }
 
@@ -782,6 +784,8 @@ export function useUpdateUiPreferences() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationKey: UI_PREFERENCES_KEY,
+    // 两处侧栏共用保存队列，避免旧请求最后完成并覆盖最新点击状态。
+    scope: { id: 'ui-preferences' },
     mutationFn: (payload: UpdateUiPreferencesRequest) => updateUiPreferences(payload),
     onMutate: async (payload) => {
       await queryClient.cancelQueries({ queryKey: UI_PREFERENCES_KEY })

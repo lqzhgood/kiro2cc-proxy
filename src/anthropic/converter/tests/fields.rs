@@ -3,11 +3,7 @@
 
 use super::super::convert::convert_request;
 use super::super::fields::model_max_output_tokens;
-#[allow(unused_imports)]
-use crate::anthropic::types::ContentBlock as _;
 use crate::anthropic::types::MessagesRequest;
-#[allow(unused_imports)]
-use crate::kiro::model::requests::conversation::Message;
 
 #[test]
 fn test_model_max_output_tokens_fable() {
@@ -293,6 +289,87 @@ fn test_claude_4_5_generation_additional_model_request_fields_is_none() {
         assert!(
             result.additional_model_request_fields.is_none(),
             "model={model} 4.5 代际必须整体省略 additionalModelRequestFields 字段"
+        );
+    }
+}
+
+#[test]
+fn test_thinking_adaptive_4_5_matches_enabled_history() {
+    for model in [
+        "claude-haiku-4.5",
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4.5",
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-5-20250929",
+        "claude-opus-4.5",
+        "claude-opus-4-5",
+        "claude-opus-4-5-20251101",
+    ] {
+        for (budget, expected_budget) in [(None, 20000), (Some(4096), 4096), (Some(30000), 24576)] {
+            let mut body = serde_json::json!({
+                "model": model, "max_tokens": 32000,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "system": "fallback rules",
+                "thinking": {"type": "adaptive"}
+            });
+            if let Some(budget) = budget {
+                body["thinking"]["budget_tokens"] = serde_json::json!(budget);
+            }
+            let mut req: MessagesRequest = serde_json::from_value(body).unwrap();
+            let adaptive = convert_request(&req).unwrap();
+            assert!(
+                adaptive.additional_model_request_fields.is_none(),
+                "{model}"
+            );
+            let history = serde_json::to_value(adaptive.conversation_state.history).unwrap();
+            assert_eq!(
+                history[0]["userInputMessage"]["content"],
+                format!(
+                    "<thinking_mode>enabled</thinking_mode><max_thinking_length>{expected_budget}</max_thinking_length>\nfallback rules"
+                ),
+                "{model} budget={budget:?}"
+            );
+
+            req.thinking.as_mut().unwrap().thinking_type = "enabled".to_string();
+            let enabled = convert_request(&req).unwrap();
+            assert_eq!(
+                history,
+                serde_json::to_value(enabled.conversation_state.history).unwrap(),
+                "{model} budget={budget:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_thinking_text_fallback_preserves_other_modes() {
+    for (model, mode) in [
+        ("claude-haiku-4.5", None),
+        ("claude-haiku-4.5", Some("disabled")),
+        ("claude-sonnet-4.5", None),
+        ("claude-sonnet-4.5", Some("disabled")),
+        ("claude-opus-4.5", None),
+        ("claude-opus-4.5", Some("disabled")),
+        ("claude-haiku-5.5", Some("adaptive")),
+        ("claude-sonnet-4.6", Some("adaptive")),
+        ("claude-opus-4.8", Some("adaptive")),
+        ("claude-fable-5.1", Some("adaptive")),
+        ("gpt-5.6-luna", Some("adaptive")),
+        ("deepseek-3.2", Some("adaptive")),
+    ] {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": model, "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "thinking": mode.map(|mode| serde_json::json!({"type": mode}))
+        }))
+        .unwrap();
+        let result = convert_request(&req).unwrap();
+        let history = serde_json::to_string(&result.conversation_state.history).unwrap();
+        assert!(!history.contains("<thinking_mode>"), "{model} {mode:?}");
+        assert!(
+            !history.contains("<max_thinking_length>"),
+            "{model} {mode:?}"
         );
     }
 }
