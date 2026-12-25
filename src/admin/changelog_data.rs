@@ -69,6 +69,114 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.15".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "Codex 账号支持 JSON / TXT 文件批量导入导出，测试连接支持选择账号可用的模型",
+                        "Codex accounts support bulk import/export via JSON/TXT files, and Test Connection now lets you choose from the account's available models",
+                    ),
+                    Bilingual::new(
+                        "使用日志支持按模型筛选，联动指标卡、请求表、按模型分组与导出",
+                        "Usage logs can be filtered by model, with metric cards, request table, per-model grouping and export following the filter",
+                    ),
+                    Bilingual::new(
+                        "新增 opus 5.6 / sonnet 5.6 模型支持，费用与 5.5 一致",
+                        "Adds support for the opus 5.6 / sonnet 5.6 models, priced the same as 5.5",
+                    ),
+                ]),
+                fix_group(vec![Bilingual::new(
+                    "修复使用日志按模型筛选时可能出现的死锁、5.6 模型别名定价不一致及 Codex gpt-reserve 费用估算缺失",
+                    "Fixed a possible deadlock when filtering usage logs by model, inconsistent pricing for 5.6 model aliases, and missing Codex gpt-reserve cost estimation",
+                )]),
+            ],
+        },
+        ReleaseNote {
+            version: "3.6.14".to_string(),
+            is_latest: false,
+            groups: vec![feat_group(vec![
+                Bilingual::new(
+                    "账号管理新增「使用详情」用量弹窗：按账号查看请求与 Credits 概览、模型分布、按 API Key 分解及质量指标，支持 7/30/90 天与全部范围切换",
+                    "Account management adds a Usage Detail dialog: per-account overviews of requests and Credits, model distribution, per-API-key breakdown and quality metrics, with 7/30/90-day and all-time ranges",
+                ),
+                Bilingual::new(
+                    "账号「更多」菜单新增测试连接：流式展示回复内容、耗时、首字延迟与 credits，支持切换模型",
+                    "The account More menu has a new Test Connection action: streams the reply with duration, time to first token and credits, and supports switching models",
+                ),
+                Bilingual::new(
+                    "使用日志支持点击行查看请求详情弹窗：展示用量概要、按模型公开定价拆分的费用明细与请求信息",
+                    "Usage logs can be clicked to open a request detail dialog showing the usage summary, cost breakdown by public model pricing and request info",
+                ),
+            ])],
+        },
+        ReleaseNote {
+            version: "3.6.13".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "新增隐私脱敏：开启后在请求发往上游前，把密钥与个人信息（API Key、私钥、Token、邮箱、身份证、银行卡等）替换为占位符，响应中自动还原；redactSecrets / redactPersonal 默认关闭，可在设置页热切换",
+                        "New privacy redaction: when enabled, secrets and personal data (API keys, private keys, tokens, emails, ID and bank card numbers) are replaced with placeholders before requests go upstream and restored in responses; redactSecrets / redactPersonal are off by default and can be toggled on the Settings page",
+                    ),
+                    Bilingual::new(
+                        "对话页支持将 mermaid 代码块渲染为流程图",
+                        "The playground page now renders mermaid code blocks as flowcharts",
+                    ),
+                    Bilingual::new(
+                        "系统提示词预设模板扩充至 16 套并统一为五段结构，新增技术调研、数据分析、重构迁移、数据库、运维部署、代码解读 6 套场景模板",
+                        "System prompt presets expand to 16 templates with a unified five-part structure, adding 6 scenario templates for technical research, data analysis, refactoring and migration, databases, operations and deployment, and code reading",
+                    ),
+                ]),
+                improve_group(vec![Bilingual::new(
+                    "macOS 构建脚本复用未变更的前端产物并启用增量编译，二次构建大幅加快",
+                    "The macOS build script reuses unchanged frontend output and enables incremental compilation, making rebuilds much faster",
+                )]),
+                fix_group(vec![Bilingual::new(
+                    "修复余额弹窗内层卡片泛白残留的问题",
+                    "Fixed inner cards in the balance dialog remaining tinted white",
+                )]),
+            ],
+        },
+        ReleaseNote {
+            version: "3.6.12".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "API Key 列表展示今日和近 30 天的 Credits 用量",
+                        "The API key list now shows today's and the last 30 days' Credits usage",
+                    ),
+                    Bilingual::new(
+                        "账号管理页无账号时显示空态引导，随明暗主题切换，并可直接添加账号或导入 KAM",
+                        "The account page shows an empty-state guide when no accounts exist, follows the light and dark theme, and links to adding an account or importing KAM",
+                    ),
+                    Bilingual::new(
+                        "服务启动后自动下载并更新 IP 归属地库，管理端与用户端自动刷新当前页",
+                        "The IP geolocation database now updates automatically after startup, and the admin and user panels refresh the current page",
+                    ),
+                ]),
+                improve_group(vec![Bilingual::new(
+                    "API Key 请求列分行显示输入和输出 Token，并统一用量统计时区为北京时间",
+                    "The API key request column shows input and output tokens on separate lines, and usage statistics now use Beijing time",
+                )]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复超过 64 字符的 MCP 工具名导致上游返回 400 的问题，超长名称缩短后发送并在响应中还原（#84）",
+                        "Fixed upstream 400 errors caused by MCP tool names longer than 64 characters. Long names are now shortened for the upstream and restored in responses (#84)",
+                    ),
+                    Bilingual::new(
+                        "修复关闭添加账号和 KAM 导入弹窗后键盘焦点丢失的问题",
+                        "Fixed keyboard focus being lost after closing the add-account and KAM import dialogs",
+                    ),
+                    Bilingual::new(
+                        "加固 IP 归属地库更新的缓存替换安全，双端短暂故障恢复后重新轮询",
+                        "Hardened cache replacement for IP geolocation database updates, and resumed polling after brief dual-end failures recover",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.6.11".to_string(),
             is_latest: false,
             groups: vec![

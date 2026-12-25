@@ -28,6 +28,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use aggregate::{DailyStore, DayTotals};
 
+/// 账号编号在删除并重启后可能复用，创建时间用于区分不同实例。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexIdentity {
+    pub id: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CodexRequest {
+    pub account: CodexIdentity,
+    pub retried: bool,
+}
+
 /// 单条用量记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +51,11 @@ pub struct UsageRecord {
     /// 账号 ID（None 表示旧数据或未知）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<u64>,
+    /// 管理端展示的 Codex 账号快照，不参与 Kiro 凭据索引。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexRequest>,
     /// 模型名称
     pub model: String,
     /// 输入 tokens
@@ -109,6 +128,8 @@ impl UsageRecord {
 #[derive(Debug, Clone, Default)]
 pub struct RecordOptions {
     pub credential_id: Option<u64>,
+    pub codex_account_label: Option<String>,
+    pub codex: Option<CodexRequest>,
     pub client_ip: Option<String>,
     pub credits_used: Option<f64>,
     pub cache_read_input_tokens: Option<i32>,
@@ -133,6 +154,11 @@ pub struct UsageSummary {
     pub total_cost: f64,
     pub total_credits: f64,
     pub total_credits_saved: f64,
+    /// 仅批量概览返回，按 UTC+8 自然日统计。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today_credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_30_days_credits: Option<f64>,
     pub by_model: Vec<ModelUsage>,
 }
 
@@ -524,6 +550,18 @@ impl UsageRecordStore {
             .unwrap_or_default()
     }
 
+    /// 指定账号的只读明细迭代器（按索引取引用，不克隆记录；供只读聚合使用）
+    pub(crate) fn iter_by_credential(
+        &self,
+        credential_id: u64,
+    ) -> impl Iterator<Item = &UsageRecord> {
+        self.cred_indices
+            .get(&credential_id)
+            .into_iter()
+            .flat_map(|indices| indices.iter())
+            .filter_map(|&idx| self.get(idx))
+    }
+
     pub(crate) fn max_api_key_id(&self) -> u32 {
         self.key_live
             .iter()
@@ -662,6 +700,8 @@ impl UsageTracker {
     ) {
         let RecordOptions {
             credential_id,
+            codex_account_label,
+            codex,
             client_ip,
             credits_used,
             cache_read_input_tokens,
@@ -674,11 +714,23 @@ impl UsageTracker {
             user_agent,
             protocol,
         } = options;
-        let cost = calculate_cost(&model, input_tokens, output_tokens);
+        // Codex 请求按 Codex 公开价估算，不能落入 Claude 的 Sonnet 兜底价
+        let cost = if codex.is_some() {
+            pricing::calculate_codex_cost(
+                &model,
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens.unwrap_or(0),
+            )
+        } else {
+            calculate_cost(&model, input_tokens, output_tokens)
+        };
         let mut records = self.records.write();
         let record = UsageRecord {
             api_key_id,
             credential_id,
+            codex_account_label,
+            codex,
             model,
             input_tokens,
             output_tokens,
@@ -715,13 +767,28 @@ impl UsageTracker {
 
     /// 获取单个 API Key 的用量汇总（读日汇总，不受明细裁剪影响）
     pub fn get_summary(&self, api_key_id: u32) -> UsageSummary {
+        self.summarize_key(api_key_id, None)
+    }
+
+    fn summarize_key(&self, api_key_id: u32, window: Option<(&str, &str)>) -> UsageSummary {
         let mut total = DayTotals::default();
+        let mut today = DayTotals::default();
+        let mut last_30_days = DayTotals::default();
         let mut by_model: HashMap<String, DayTotals> = HashMap::new();
-        {
-            let daily = self.daily.read();
-            for (k, t) in daily.iter_key(api_key_id) {
-                total.merge(t);
-                by_model.entry(k.model.clone()).or_default().merge(t);
+        for (k, t) in self.daily.read().iter_key(api_key_id) {
+            total.merge(t);
+            by_model
+                .entry(aggregate::canonical_model_name(&k.model))
+                .or_default()
+                .merge(t);
+            if let Some((from, to)) = window
+                && from <= k.date.as_str()
+                && k.date.as_str() <= to
+            {
+                last_30_days.merge(t);
+                if k.date == to {
+                    today.merge(t);
+                }
             }
         }
         let legacy = self
@@ -739,6 +806,8 @@ impl UsageTracker {
             total_cost: total.cost,
             total_credits: total.credits,
             total_credits_saved: total.credits_saved,
+            today_credits: window.map(|_| today.credits),
+            last_30_days_credits: window.map(|_| last_30_days.credits),
             by_model: by_model
                 .into_iter()
                 .map(|(model, t)| ModelUsage {
@@ -756,12 +825,21 @@ impl UsageTracker {
 
     /// 获取所有 API Key 的用量概览
     pub fn get_all_summaries(&self) -> Vec<UsageSummary> {
+        self.get_all_summaries_at(Utc::now())
+    }
+
+    fn get_all_summaries_at(&self, now: DateTime<Utc>) -> Vec<UsageSummary> {
         let mut key_ids: Vec<u32> = self.daily.read().key_ids();
         key_ids.extend(self.lifetime_keys.read().keys().copied());
         key_ids.sort();
         key_ids.dedup();
 
-        key_ids.iter().map(|&id| self.get_summary(id)).collect()
+        let today = aggregate::cst_date_of(&now);
+        let from = aggregate::cst_date_of(&(now - chrono::Duration::days(29)));
+        key_ids
+            .into_iter()
+            .map(|id| self.summarize_key(id, Some((&from, &today))))
+            .collect()
     }
 
     /// 历史用量记录中出现过的最大 API Key ID
@@ -796,6 +874,7 @@ impl UsageTracker {
 }
 
 mod aggregate;
+mod credential_stats;
 mod daily;
 mod export;
 mod outcome;
@@ -805,7 +884,12 @@ mod pricing;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use aggregate::canonical_model_name;
 pub use daily::UsageFilter;
+pub(crate) use daily::is_valid_model_filter;
+pub use pagination::{UsageRecordItem, UsageRecordPricing};
+// admin 层按名引用 CredentialUsageStats（fill_api_key_metadata 辅助函数参数类型）
+pub use credential_stats::CredentialUsageStats;
 pub use export::{ExportAudience, ExportScope};
 pub use outcome::RequestGuard;
 pub(crate) use pricing::{

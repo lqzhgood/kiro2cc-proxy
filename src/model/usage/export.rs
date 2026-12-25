@@ -1,4 +1,4 @@
-//! 使用日志 CSV 导出：按 API Key / 账号 / CST 日期区间筛出全部明细并渲染为 CSV。
+//! 使用日志 CSV 导出：按 API Key / 账号 / 模型 / CST 日期区间筛出全部明细并渲染为 CSV。
 //!
 //! 与分页接口的差异：导出不分页、不套用分页接口的 2000 / 10000 条截断，
 //! 返回范围内仍留存于明细缓冲的全部记录（单 Key / 账号上限见 `MAX_RECORDS_PER_KEY`）。
@@ -10,13 +10,13 @@ use super::aggregate::{cst_date_of, cst_date_range_to_utc};
 use super::{UsageRecord, UsageTracker, get_k_ref};
 
 /// 导出范围
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ExportScope<'a> {
     /// 单个 API Key 的全部明细
     ApiKey(u32),
     /// 单个账号的全部明细
     Credential(u64),
-    /// CST（UTC+8）日期闭区间 `[from, to]`（`YYYY-MM-DD`，两端含），可选按 API Key / 账号过滤
+    /// CST（UTC+8）日期闭区间 `[from, to]`（`YYYY-MM-DD`，两端含），可选按 API Key / 账号 / 模型过滤
     DateRange {
         from: &'a str,
         to: &'a str,
@@ -277,14 +277,14 @@ impl UsageTracker {
         credential_emails: &Emails,
     ) -> String {
         // 预解析 CST 日期区间为 UTC 闭开区间，避免读锁内逐条格式化日期字符串
-        let utc_range = match scope {
+        let utc_range = match &scope {
             ExportScope::DateRange { from, to, .. } => cst_date_range_to_utc(from, to),
             _ => None,
         };
         let matches_scope = |r: &UsageRecord| -> bool {
-            match scope {
-                ExportScope::ApiKey(id) => r.api_key_id == id,
-                ExportScope::Credential(id) => r.credential_id == Some(id),
+            match &scope {
+                ExportScope::ApiKey(id) => r.api_key_id == *id,
+                ExportScope::Credential(id) => r.credential_id == Some(*id),
                 ExportScope::DateRange { from, to, filter } => {
                     if !filter.matches_record(r) {
                         return false;
@@ -293,7 +293,7 @@ impl UsageTracker {
                         r.created_at >= start_utc && r.created_at < end_utc
                     } else {
                         let d = cst_date_of(&r.created_at);
-                        from <= d.as_str() && d.as_str() <= to
+                        *from <= d.as_str() && d.as_str() <= *to
                     }
                 }
             }
@@ -303,9 +303,9 @@ impl UsageTracker {
         let (mut matched, already_sorted): (Vec<UsageRecord>, bool) = {
             let records = self.records.read();
             if records.is_monotonic() {
-                let list = match scope {
-                    ExportScope::ApiKey(id) => records.collect_by_key_newest_first(id),
-                    ExportScope::Credential(id) => records.collect_by_credential_newest_first(id),
+                let list = match &scope {
+                    ExportScope::ApiKey(id) => records.collect_by_key_newest_first(*id),
+                    ExportScope::Credential(id) => records.collect_by_credential_newest_first(*id),
                     ExportScope::DateRange { .. } => {
                         let start_bound = utc_range.map(|(s, _)| s);
                         let mut out = Vec::new();
@@ -380,6 +380,8 @@ mod tests {
         UsageRecord {
             api_key_id,
             credential_id,
+            codex_account_label: None,
+            codex: None,
             model: "claude-opus-4.6".to_string(),
             input_tokens: 100,
             output_tokens: 10,

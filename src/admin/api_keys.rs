@@ -64,6 +64,7 @@ pub async fn create_api_key(
             payload.limit_unit,
             payload.duration_days,
             payload.bound_credential_ids,
+            payload.bound_codex_ids,
         )
     })
     .await
@@ -106,6 +107,7 @@ pub async fn update_api_key(
             payload.limit_unit,
             payload.duration_days,
             payload.bound_credential_ids,
+            payload.bound_codex_ids,
         )
     })
     .await
@@ -253,7 +255,10 @@ pub async fn get_key_usage_records(
     })
     .await
     {
-        Ok(paged) => Json(paged).into_response(),
+        Ok(mut paged) => {
+            fill_record_metadata(&mut paged.records, state.api_key_manager.as_deref());
+            Json(paged).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(AdminErrorResponse::internal_error(format!(
@@ -293,7 +298,10 @@ pub async fn get_credential_usage_records(
     })
     .await
     {
-        Ok(paged) => Json(paged).into_response(),
+        Ok(mut paged) => {
+            fill_record_metadata(&mut paged.records, state.api_key_manager.as_deref());
+            Json(paged).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(AdminErrorResponse::internal_error(format!(
@@ -302,6 +310,146 @@ pub async fn get_credential_usage_records(
             ))),
         )
             .into_response(),
+    }
+}
+
+/// GET /api/admin/credentials/:id/usage/stats?days=N
+/// 获取单个账号的用量详情统计（区间汇总 / 今日 / 最高日 / 历史 / 模型 / Key / 质量）。
+/// `days` 缺省 30，`0` 表示全部，非零钳制到 1..=366，非法返回 400。
+pub async fn get_credential_usage_stats(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(tracker) = &state.usage_tracker else {
+        let error = AdminErrorResponse::internal_error("用量追踪未启用");
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let days = match params.get("days").map(|s| s.trim()) {
+        None | Some("") => 30,
+        Some(v) => match v.parse::<u64>() {
+            Ok(d) => d.min(u64::from(u32::MAX)) as u32,
+            Err(_) => return bad_request("days 须为非负整数"),
+        },
+    };
+    let tracker = std::sync::Arc::clone(tracker);
+    match tokio::task::spawn_blocking(move || tracker.get_usage_stats_for_credential(id, days))
+        .await
+    {
+        Ok(stats) => {
+            // 补齐 API Key 名称与脱敏串；apiKeyId=0（主密钥）或查不到时保持 None
+            let mut stats = stats;
+            fill_api_key_metadata(&mut stats, state.api_key_manager.as_deref());
+            Json(stats).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AdminErrorResponse::internal_error(format!(
+                "查询账号用量统计失败: {}",
+                e
+            ))),
+        )
+            .into_response(),
+    }
+}
+
+/// Codex 本地统计只读取带独立身份的新记录。
+pub async fn get_codex_usage_stats(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(tracker) = state.usage_tracker.clone() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(account) = state.codex.as_ref().and_then(|svc| svc.store.get(id)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let identity = account.usage_identity();
+    let days = match params.get("days").map(String::as_str) {
+        None | Some("30") => 30,
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("7") => 7,
+        Some("90") => 90,
+        _ => return bad_request("days 仅支持 0、1、7、30、90"),
+    };
+    let mut stats = match crate::common::blocking_query("codex/usage/stats", move || {
+        tracker.codex_stats(identity, days)
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+    if let Some(manager) = &state.api_key_manager {
+        for item in &mut stats.by_api_key {
+            if let Some(key) = manager.get_by_id(item.api_key_id) {
+                item.masked = Some(mask_api_key_for_stats(&key.key));
+                item.name = Some(key.name);
+            }
+        }
+    }
+    Json(stats).into_response()
+}
+
+/// 补齐 byApiKey 的名称与脱敏串：逐条按 `api_key_id` 查询（`get_by_id` O(1)），
+/// 不克隆全站 Key；`apiKeyId=0`（主密钥）或已删除 / 未启用 Key 管理器时保持 None。
+fn fill_api_key_metadata(
+    stats: &mut crate::model::usage::CredentialUsageStats,
+    manager: Option<&crate::model::api_key::ApiKeyManager>,
+) {
+    let Some(manager) = manager else {
+        return;
+    };
+    for item in stats.by_api_key.iter_mut() {
+        if item.api_key_id == 0 {
+            continue;
+        }
+        if let Some(key) = manager.get_by_id(item.api_key_id) {
+            item.api_key_name = Some(key.name);
+            item.api_key_masked = Some(mask_api_key_for_stats(&key.key));
+        }
+    }
+}
+
+/// API Key 脱敏串：长度 ≤ 14 也一律掩码（短 Key 原样展示会泄露有效密钥）；
+/// 长 Key 保留前 7 位 + `...` + 末 4 位（按字符截取，避免切断多字节字符）。
+fn mask_api_key_for_stats(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 14 {
+        return "****".to_string();
+    }
+    let head: String = chars.iter().take(7).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{head}...{tail}")
+}
+
+/// 补齐明细记录的 API Key 名称 / 脱敏串与模型公开定价（仅管理端调用）。
+///
+/// `api_key_id = 0`（主密钥）或查不到时 Key 名称保持 None；
+/// Codex 模型优先用 Codex 参考价（与模型页口径一致），其余走公开定价表。
+fn fill_record_metadata(
+    records: &mut [crate::model::usage::UsageRecordItem],
+    api_key_manager: Option<&crate::model::api_key::ApiKeyManager>,
+) {
+    for item in records.iter_mut() {
+        if item.api_key_id != 0
+            && let Some(key) = api_key_manager.and_then(|m| m.get_by_id(item.api_key_id))
+        {
+            item.api_key_name = Some(key.name);
+            item.api_key_masked = Some(mask_api_key_for_stats(&key.key));
+        }
+        let pricing = if crate::codex::models::is_codex_model(&item.model) {
+            super::model_pricing::codex_model_pricing(&item.model)
+        } else {
+            super::model_pricing::model_pricing(&item.model)
+        };
+        item.pricing = pricing.map(|p| crate::model::usage::UsageRecordPricing {
+            input: p.input,
+            cache_read: p.cache_read,
+            output: p.output,
+        });
     }
 }
 
@@ -406,8 +554,8 @@ pub async fn get_rpm(State(state): State<AdminState>) -> impl IntoResponse {
     .into_response()
 }
 
-/// GET /api/admin/usage/daily?api_key_id=1&credential_id=2
-/// 获取所有日期的用量汇总（按日期降序，可选按 API Key / 账号过滤）
+/// GET /api/admin/usage/daily?api_key_id=1&credential_id=2&model=claude-opus-4.6
+/// 获取所有日期的用量汇总（按日期降序，可选按 API Key / 账号 / 模型过滤）
 pub async fn get_daily_usage(
     State(state): State<AdminState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -416,15 +564,15 @@ pub async fn get_daily_usage(
         let error = AdminErrorResponse::internal_error("用量追踪未启用");
         return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
     };
-    let filter = match parse_usage_filter(&params) {
+    let filter = match parse_usage_filter(&state, &params) {
         Ok(f) => f,
         Err(message) => return bad_request(message),
     };
     Json(tracker.get_daily_summaries_filtered(filter)).into_response()
 }
 
-/// GET /api/admin/usage/daily/{date}/records?page=1&page_size=50&api_key_id=1&credential_id=2
-/// 分页获取指定日期的原始请求记录（最多 2000 条，可选按 API Key / 账号过滤）
+/// GET /api/admin/usage/daily/{date}/records?page=1&page_size=50&api_key_id=1&credential_id=2&model=claude-opus-4.6
+/// 分页获取指定日期的原始请求记录（最多 2000 条，可选按 API Key / 账号 / 模型过滤）
 pub async fn get_daily_usage_records(
     State(state): State<AdminState>,
     Path(date): Path<String>,
@@ -437,7 +585,7 @@ pub async fn get_daily_usage_records(
     if !is_valid_date(&date) {
         return bad_request("date 须为 YYYY-MM-DD 格式");
     }
-    let filter = match parse_usage_filter(&params) {
+    let filter = match parse_usage_filter(&state, &params) {
         Ok(f) => f,
         Err(message) => return bad_request(message),
     };
@@ -457,7 +605,10 @@ pub async fn get_daily_usage_records(
     })
     .await
     {
-        Ok(paged) => Json(paged).into_response(),
+        Ok(mut paged) => {
+            fill_record_metadata(&mut paged.records, state.api_key_manager.as_deref());
+            Json(paged).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(AdminErrorResponse::internal_error(format!(
@@ -469,8 +620,8 @@ pub async fn get_daily_usage_records(
     }
 }
 
-/// GET /api/admin/usage/records?from=YYYY-MM-DD&to=YYYY-MM-DD&page=1&page_size=50&api_key_id=1&credential_id=2
-/// 分页获取 CST 闭区间 [from, to] 的原始请求记录（降序保留最新 10000 条，可选按 API Key / 账号过滤）
+/// GET /api/admin/usage/records?from=YYYY-MM-DD&to=YYYY-MM-DD&page=1&page_size=50&api_key_id=1&credential_id=2&model=claude-opus-4.6
+/// 分页获取 CST 闭区间 [from, to] 的原始请求记录（降序保留最新 10000 条，可选按 API Key / 账号 / 模型过滤）
 pub async fn get_usage_records(
     State(state): State<AdminState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -483,7 +634,7 @@ pub async fn get_usage_records(
         Ok(range) => (range.0.to_string(), range.1.to_string()),
         Err(message) => return bad_request(message),
     };
-    let filter = match parse_usage_filter(&params) {
+    let filter = match parse_usage_filter(&state, &params) {
         Ok(f) => f,
         Err(message) => return bad_request(message),
     };
@@ -504,7 +655,10 @@ pub async fn get_usage_records(
     })
     .await
     {
-        Ok(paged) => Json(paged).into_response(),
+        Ok(mut paged) => {
+            fill_record_metadata(&mut paged.records, state.api_key_manager.as_deref());
+            Json(paged).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(AdminErrorResponse::internal_error(format!(
@@ -516,8 +670,8 @@ pub async fn get_usage_records(
     }
 }
 
-/// GET /api/admin/usage/by-model?from=YYYY-MM-DD&to=YYYY-MM-DD&api_key_id=1&credential_id=2
-/// 按模型聚合的全量用量（日汇总口径）。from/to 须同时给出或同时省略（省略即不限日期）
+/// GET /api/admin/usage/by-model?from=YYYY-MM-DD&to=YYYY-MM-DD&api_key_id=1&credential_id=2&model=claude-opus-4.6
+/// 按模型聚合的全量用量（日汇总口径，可选按 API Key / 账号 / 模型过滤）。from/to 须同时给出或同时省略（省略即不限日期）
 pub async fn get_usage_by_model(
     State(state): State<AdminState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -534,11 +688,53 @@ pub async fn get_usage_by_model(
     } else {
         None
     };
-    let filter = match parse_usage_filter(&params) {
+    let filter = match parse_usage_filter(&state, &params) {
         Ok(f) => f,
         Err(message) => return bad_request(message),
     };
     Json(tracker.get_model_summaries_filtered(range, filter)).into_response()
+}
+
+/// GET /api/admin/usage/models?api_key_id=1&credential_id=2&from=YYYY-MM-DD&to=YYYY-MM-DD
+/// 返回当前筛选范围内出现过的模型（归一化去重，不受 model 参数影响）
+pub async fn get_usage_models(
+    State(state): State<AdminState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(tracker) = &state.usage_tracker else {
+        let error = AdminErrorResponse::internal_error("用量追踪未启用");
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let range = if params.contains_key("from") || params.contains_key("to") {
+        match parse_cst_date_range(&params) {
+            Ok((from, to)) => Some((from.to_string(), to.to_string())),
+            Err(message) => return bad_request(message),
+        }
+    } else {
+        None
+    };
+    let filter = match parse_usage_filter(&state, &params) {
+        Ok(f) => f,
+        Err(message) => return bad_request(message),
+    };
+    let tracker = std::sync::Arc::clone(tracker);
+    match tokio::task::spawn_blocking(move || {
+        let range = range
+            .as_ref()
+            .map(|(from, to)| (from.as_str(), to.as_str()));
+        tracker.get_usage_models(range, &filter)
+    })
+    .await
+    {
+        Ok(models) => Json(models).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AdminErrorResponse::internal_error(format!(
+                "查询模型列表失败: {e}"
+            ))),
+        )
+            .into_response(),
+    }
 }
 
 /// 400 响应（invalid_request）
@@ -547,8 +743,10 @@ fn bad_request(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(error)).into_response()
 }
 
-/// 解析可选的 `api_key_id` 与 `credential_id` 过滤参数（空串视为未传，非法数值返回 400 错误文案）
+/// 解析可选的 `api_key_id` / `credential_id` / `codex_account_id` / `model` 过滤参数
+/// （空串视为未传；非法数值，或超长、含控制字符的 `model`，返回 400 错误文案）
 fn parse_usage_filter(
+    state: &AdminState,
     params: &std::collections::HashMap<String, String>,
 ) -> Result<UsageFilter, &'static str> {
     let api_key_id = match params.get("api_key_id").map(|s| s.trim()) {
@@ -559,9 +757,31 @@ fn parse_usage_filter(
         None | Some("") => None,
         Some(v) => Some(v.parse::<u64>().map_err(|_| "credential_id 须为非负整数")?),
     };
+    let codex = match params.get("codex_account_id").map(|s| s.trim()) {
+        None | Some("") => None,
+        Some(_) if credential_id.is_some() => return Err("不能同时筛选 Kiro 和 Codex 账号"),
+        Some(raw) => {
+            let id = raw.parse::<u64>().map_err(|_| "Codex 账号编号无效")?;
+            let account = state
+                .codex
+                .as_ref()
+                .and_then(|s| s.store.get(id))
+                .ok_or("Codex 账号不存在")?;
+            Some(account.usage_identity())
+        }
+    };
+    let model = match params.get("model").map(|s| s.trim()) {
+        None | Some("") => None,
+        Some(v) if !crate::model::usage::is_valid_model_filter(v) => {
+            return Err("model 参数无效");
+        }
+        Some(v) => Some(crate::model::usage::canonical_model_name(v)),
+    };
     Ok(UsageFilter {
         api_key_id,
         credential_id,
+        codex,
+        model,
     })
 }
 
@@ -599,8 +819,8 @@ fn export_timestamp() -> String {
     chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
-/// GET /api/admin/usage/records/download?from=YYYY-MM-DD&to=YYYY-MM-DD&api_key_id=1&credential_id=2
-/// 下载 CST 闭区间 [from, to] 内请求记录（CSV，不分页、不截断，可选按 API Key / 账号过滤）
+/// GET /api/admin/usage/records/download?from=YYYY-MM-DD&to=YYYY-MM-DD&api_key_id=1&credential_id=2&model=claude-opus-4.6
+/// 下载 CST 闭区间 [from, to] 内请求记录（CSV，不分页、不截断，可选按 API Key / 账号 / 模型过滤）
 pub async fn download_usage_records(
     State(state): State<AdminState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -613,7 +833,7 @@ pub async fn download_usage_records(
         Ok(range) => (range.0.to_string(), range.1.to_string()),
         Err(message) => return bad_request(message),
     };
-    let filter = match parse_usage_filter(&params) {
+    let filter = match parse_usage_filter(&state, &params) {
         Ok(f) => f,
         Err(message) => return bad_request(message),
     };
@@ -755,6 +975,9 @@ pub async fn get_throttle_logs(
 }
 
 #[cfg(test)]
+mod usage_stats_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -766,7 +989,7 @@ mod tests {
     use crate::kiro::token_manager::MultiTokenManager;
     use crate::model::config::Config;
 
-    fn empty_admin_state() -> AdminState {
+    pub(super) fn empty_admin_state() -> AdminState {
         let token_manager =
             MultiTokenManager::new(Config::default(), vec![], None, None, false).unwrap();
         let service = AdminService::new(Arc::new(token_manager));
@@ -820,10 +1043,10 @@ mod tests {
 
     /// 测试专用临时目录：Drop 时清理，即使中途 assert! panic 也不残留
     /// （标准库 unwind 会执行 Drop），避免 CI 机器上堆积垂悬目录。
-    struct TempDirGuard(std::path::PathBuf);
+    pub(super) struct TempDirGuard(pub(super) std::path::PathBuf);
 
     impl TempDirGuard {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "kiro2cc_admin_usage_records_{}",
                 uuid::Uuid::new_v4()
@@ -840,7 +1063,7 @@ mod tests {
     }
 
     /// 构造带用量追踪器的 AdminState（临时目录隔离明细与累计文件）
-    fn admin_state_with_usage_tracker() -> (
+    pub(super) fn admin_state_with_usage_tracker() -> (
         AdminState,
         std::sync::Arc<crate::model::usage::UsageTracker>,
         TempDirGuard,
@@ -927,6 +1150,8 @@ mod tests {
         tracker.records.write().push(UsageRecord {
             api_key_id: 1,
             credential_id,
+            codex_account_label: None,
+            codex: None,
             model: "claude-opus-4.6".to_string(),
             input_tokens: 100,
             output_tokens: 10,
@@ -950,13 +1175,13 @@ mod tests {
         });
     }
 
-    fn utc_at(s: &str) -> chrono::DateTime<chrono::Utc> {
+    pub(super) fn utc_at(s: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(s)
             .unwrap()
             .with_timezone(&chrono::Utc)
     }
 
-    fn parse_test_query(query: &str) -> std::collections::HashMap<String, String> {
+    pub(super) fn parse_test_query(query: &str) -> std::collections::HashMap<String, String> {
         query
             .split('&')
             .filter(|kv| !kv.is_empty())
@@ -1263,6 +1488,8 @@ mod tests {
             let rec = crate::model::usage::UsageRecord {
                 api_key_id,
                 credential_id,
+                codex_account_label: None,
+                codex: None,
                 model: "claude-opus-4.6".to_string(),
                 input_tokens: 100,
                 output_tokens: 20,
@@ -1374,5 +1601,97 @@ mod tests {
             2,
             "表头 + 匹配的 1 条"
         );
+    }
+
+    async fn call_usage_models(
+        state: AdminState,
+        query: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let params = parse_test_query(query);
+        let response = get_usage_models(State(state), axum::extract::Query(params))
+            .await
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("读取响应体失败");
+        (
+            status,
+            serde_json::from_slice(&body).expect("解析响应体失败"),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_usage_endpoints_filter_by_model_and_list_models() {
+        let (state, tracker, _guard) = admin_state_with_usage_tracker();
+        let insert = |model: &str, at: &str, cost: f64| {
+            let rec = crate::model::usage::UsageRecord {
+                api_key_id: 1,
+                credential_id: Some(7),
+                codex_account_label: None,
+                codex: None,
+                model: model.to_string(),
+                input_tokens: 100,
+                output_tokens: 20,
+                estimated_cost: cost,
+                credits_used: Some(cost * 2.0),
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: 0,
+                cache_creation_1h_input_tokens: 0,
+                created_at: utc_at(at),
+                client_ip: None,
+                effort: None,
+                first_token_ms: None,
+                duration_ms: None,
+                thinking_token_count: None,
+                is_stream: Some(true),
+                user_agent: None,
+                outcome: None,
+                error_message: None,
+                protocol: None,
+            };
+            tracker.daily.write().add(&rec);
+            tracker.records.write().push(rec);
+        };
+        insert("claude-opus-4.6", "2026-10-02T02:00:00Z", 1.0);
+        insert("claude-sonnet-4.5", "2026-10-02T03:00:00Z", 2.0);
+
+        let (status, body) = call_usage_records(
+            state.clone(),
+            "from=2026-10-02&to=2026-10-02&model=claude-opus-4-6",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["records"][0]["model"], "claude-opus-4.6");
+
+        let (status, body) = call_usage_models(
+            state.clone(),
+            "from=2026-10-02&to=2026-10-02&model=claude-opus-4.6",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!(["claude-opus-4.6", "claude-sonnet-4.5"])
+        );
+
+        let (status, body) = call_usage_by_model(
+            state.clone(),
+            "from=2026-10-02&to=2026-10-02&model=claude-sonnet-4-5",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["model"], "claude-sonnet-4.5");
+
+        let long_model = "x".repeat(201);
+        let (status, _) = call_usage_records(
+            state.clone(),
+            &format!("from=2026-10-02&to=2026-10-02&model={long_model}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

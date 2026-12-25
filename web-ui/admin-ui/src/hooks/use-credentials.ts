@@ -27,6 +27,8 @@ import {
   setThinkingCollapse,
   getShowSessionCredits,
   setShowSessionCredits,
+  getRedact,
+  setRedact,
   getCliProtocol,
   setCliProtocol,
   getDumpKiroBody,
@@ -54,10 +56,12 @@ import {
   getCredentialUsageSummary,
   getCredentialTodaySummary,
   getCredentialRangeSummary,
+  getCredentialUsageStats,
   getDailyUsage,
   getDailyUsageRecords,
   getUsageRecordsByRange,
   getUsageByModel,
+  getUsageModels,
   getThrottleLogs,
   getFailureLogs,
   getModels,
@@ -66,6 +70,7 @@ import {
   getUiPreferences,
   updateUiPreferences,
 } from '@/api/credentials'
+import { getCodexAccountModels } from '@/api/codex'
 import type {
   AddCredentialRequest,
   UpdateCredentialRequest,
@@ -330,6 +335,19 @@ export function useSetShowSessionCredits() {
   })
 }
 
+// 隐私脱敏开关
+export function useRedact(kind: 'secrets' | 'personal') {
+  return useQuery({ queryKey: ['redact', kind], queryFn: () => getRedact(kind) })
+}
+
+export function useSetRedact(kind: 'secrets' | 'personal') {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (enabled: boolean) => setRedact(kind, enabled),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['redact', kind] }),
+  })
+}
+
 // 获取全局 kiro-cli 请求形态开关
 export function useCliProtocol() {
   return useQuery({
@@ -541,6 +559,20 @@ export function useCredential30DaysSummary(id: number, enabled = true) {
   })
 }
 
+// 查询单账号用量详情统计（60s 自动刷新；days=0 表示全部；id 为 null 时停止请求）
+export function useCredentialUsageStats(id: number | null, days: number, enabled = true) {
+  return useQuery({
+    queryKey: ['credentialUsageStats', id, days],
+    queryFn: () => {
+      if (id === null) throw new Error('credentialUsageStats: credential id is null')
+      return getCredentialUsageStats(id, days)
+    },
+    enabled: enabled && id !== null && id > 0,
+    refetchInterval: 60000,
+    placeholderData: keepPreviousData,
+  })
+}
+
 // ============ RPM 监控 Hooks ============
 
 // 查询实时 RPM 数据（每 5 秒刷新）
@@ -594,11 +626,23 @@ export function useCredentialModels(id: number | null) {
   })
 }
 
+export function isCodexOnly(key: ApiKeyItem | null) {
+  return !!key?.boundCodexIds?.length && !key.boundCredentialIds?.length
+}
+
 // 对话模型取当前 Key 可用账号的并集，不复用任意单账号的全局模型列表
 export function usePlaygroundModels(key: ApiKeyItem | null) {
   const credentials = useCredentials()
+  const codexOnly = isCodexOnly(key)
+  const codex = useQuery({
+    queryKey: ['playground-codex-models', key?.id, key?.boundCodexIds],
+    queryFn: () => getCodexAccountModels(key!.id),
+    enabled: codexOnly,
+    staleTime: 0,
+    retry: false,
+  })
   const boundIds = key?.boundCredentialIds
-  const ids = key && !credentials.isError
+  const ids = key && !codexOnly && !credentials.isError
     ? (credentials.data?.credentials ?? [])
         .filter((c) => !c.disabled && (!boundIds?.length || boundIds.includes(c.id)))
         .map((c) => c.id)
@@ -610,6 +654,14 @@ export function usePlaygroundModels(key: ApiKeyItem | null) {
       retry: false,
     })),
   })
+  if (codexOnly) {
+    return {
+      models: codex.isSuccess && !codex.isFetching ? codex.data.data : [],
+      isPending: codex.isPending || codex.isFetching,
+      isError: codex.isError || (codex.data?.failed ?? 0) > 0,
+      refetch: codex.refetch,
+    }
+  }
   const isPending = key !== null && (credentials.isPending || queries.some((q) => q.isPending))
   const models = new Map<string, ModelItem>()
   if (!isPending && !credentials.isError) {
@@ -687,10 +739,11 @@ export function useChangelog() {
 export function useDailyUsage(filter?: UsageLogFilter) {
   const apiKeyId = filter?.apiKeyId ?? null
   const credentialId = filter?.credentialId ?? null
-  const hasFilter = apiKeyId !== null || credentialId !== null
+  const model = filter?.model ?? null
+  const hasFilter = apiKeyId !== null || credentialId !== null || model !== null
   return useQuery({
-    queryKey: hasFilter ? ['dailyUsage', apiKeyId, credentialId] : ['dailyUsage'],
-    queryFn: () => getDailyUsage(hasFilter ? { apiKeyId, credentialId } : undefined),
+    queryKey: hasFilter ? ['dailyUsage', apiKeyId, credentialId, model] : ['dailyUsage'],
+    queryFn: () => getDailyUsage(hasFilter ? { apiKeyId, credentialId, model } : undefined),
     refetchInterval: 60000,
   })
 }
@@ -703,9 +756,10 @@ export function useDailyUsageRecords(
 ) {
   const apiKeyId = filter?.apiKeyId ?? null
   const credentialId = filter?.credentialId ?? null
+  const model = filter?.model ?? null
   return useQuery({
-    queryKey: ['dailyUsageRecords', date, page, pageSize, apiKeyId, credentialId],
-    queryFn: () => getDailyUsageRecords(date, page, pageSize, { apiKeyId, credentialId }),
+    queryKey: ['dailyUsageRecords', date, page, pageSize, apiKeyId, credentialId, model],
+    queryFn: () => getDailyUsageRecords(date, page, pageSize, { apiKeyId, credentialId, model }),
     enabled: !!date,
   })
 }
@@ -719,9 +773,10 @@ export function useUsageRecordsByRange(
 ) {
   const apiKeyId = filter?.apiKeyId ?? null
   const credentialId = filter?.credentialId ?? null
+  const model = filter?.model ?? null
   return useQuery({
-    queryKey: ['usageRecordsByRange', from, to, page, pageSize, apiKeyId, credentialId],
-    queryFn: () => getUsageRecordsByRange(from, to, page, pageSize, { apiKeyId, credentialId }),
+    queryKey: ['usageRecordsByRange', from, to, page, pageSize, apiKeyId, credentialId, model],
+    queryFn: () => getUsageRecordsByRange(from, to, page, pageSize, { apiKeyId, credentialId, model }),
     enabled: !!from && !!to,
   })
 }
@@ -729,10 +784,21 @@ export function useUsageRecordsByRange(
 export function useUsageByModel(from?: string, to?: string, filter?: UsageLogFilter) {
   const apiKeyId = filter?.apiKeyId ?? null
   const credentialId = filter?.credentialId ?? null
+  const model = filter?.model ?? null
   return useQuery({
-    queryKey: ['usageByModel', from ?? null, to ?? null, apiKeyId, credentialId],
-    queryFn: () => getUsageByModel(from, to, { apiKeyId, credentialId }),
-    placeholderData: keepPreviousData,
+    queryKey: ['usageByModel', from ?? null, to ?? null, apiKeyId, credentialId, model],
+    queryFn: () => getUsageByModel(from, to, { apiKeyId, credentialId, model }),
+    placeholderData: credentialId != null && credentialId < 0 ? undefined : keepPreviousData,
+    refetchInterval: 60000,
+  })
+}
+
+export function useUsageModels(from?: string, to?: string, filter?: UsageLogFilter) {
+  const apiKeyId = filter?.apiKeyId ?? null
+  const credentialId = filter?.credentialId ?? null
+  return useQuery({
+    queryKey: ['usageModels', from ?? null, to ?? null, apiKeyId, credentialId],
+    queryFn: () => getUsageModels(from, to, { apiKeyId, credentialId }),
     refetchInterval: 60000,
   })
 }

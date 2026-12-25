@@ -11,6 +11,8 @@ import { ApiKeyPanelFoot } from '@/components/api-key-panel-foot'
 import { Button } from '@/components/ui/button'
 import { useQueryClient } from '@tanstack/react-query'
 import { useApiKeys, useCreateApiKey, useUpdateApiKey, useDeleteApiKey, useAllUsage, useResetKeyUsage, useRpm, useCredentials, useCredentialBalances, useDailyUsage } from '@/hooks/use-credentials'
+import { useCodexAccounts, useCodexEnabled } from '@/hooks/use-codex'
+import { codexLabel } from '@/lib/codex'
 import { CreateKeyDialog } from '@/components/api-keys/create-key-dialog'
 import { EditKeyDialog } from '@/components/api-keys/edit-key-dialog'
 import { PurgeDialog } from '@/components/api-keys/purge-dialog'
@@ -27,7 +29,8 @@ import { localeTag } from '@/lib/locale'
 import { confirmDialog } from '@/components/ui/confirm-dialog'
 import type { ApiKeyItem, UsageSummary } from '@/types/api'
 import { ApiKeysUsageMetrics } from '@/components/api-keys/usage-metrics'
-import { EXPIRING_SOON_MS, ITEMS_PER_PAGE, formatLocalDate, type KeyStatusFilter, type SortBy } from '@/components/api-keys/panel-constants'
+import { EXPIRING_SOON_MS, ITEMS_PER_PAGE, type KeyStatusFilter, type SortBy } from '@/components/api-keys/panel-constants'
+import { cstDateString } from '@/components/daily-shared'
 import { getInitialEditDuration, parsePositiveQuota, toDurationDays } from '@/lib/api-key-form'
 
 interface ApiKeysPanelProps {
@@ -47,6 +50,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   /** 是否选择"无限额度"，默认开启（不限制消费额度） */
   const [newUnlimited, setNewUnlimited] = useState(true)
   const [newBoundCredentialIds, setNewBoundCredentialIds] = useState<number[]>([])
+  const [newBoundCodexIds, setNewBoundCodexIds] = useState<number[]>([])
   const [editName, setEditName] = useState('')
   const [editMode, setEditMode] = useState<'date' | 'quota'>('date')
   const [editDuration, setEditDuration] = useState<number | null | ''>(1)
@@ -55,6 +59,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   const [editExpiryDirty, setEditExpiryDirty] = useState(false)
   const [editDurationUnit, setEditDurationUnit] = useState<'days' | 'hours'>('days')
   const [editBoundCredentialIds, setEditBoundCredentialIds] = useState<number[]>([])
+  const [editBoundCodexIds, setEditBoundCodexIds] = useState<number[]>([])
   const [editSpendingLimitInput, setEditSpendingLimitInput] = useState('100')
   const [editLimitUnit, setEditLimitUnit] = useState<'usd' | 'credits'>('usd')
   const [editUnlimited, setEditUnlimited] = useState(false)
@@ -88,8 +93,12 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
   }
 
   const { data: credentials } = useCredentials()
+  const { data: codexEnabledData } = useCodexEnabled()
+  const codexOn = codexEnabledData?.enabled === true
+  const { data: codexData } = useCodexAccounts(codexOn)
+  const codexMap = new Map((codexData?.accounts ?? []).map((a) => [a.id, a]))
   const { data: apiKeys, isLoading, refetch: refetchKeys } = useApiKeys()
-  const { data: usageData, dataUpdatedAt, refetch: refetchUsage } = useAllUsage()
+  const { data: usageData, isError: usageError, dataUpdatedAt, refetch: refetchUsage } = useAllUsage()
   const { data: rpmData } = useRpm()
   const { data: dailyUsageData } = useDailyUsage()
   const queryClient = useQueryClient()
@@ -204,6 +213,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     setNewLimitUnit('usd')
     setNewUnlimited(true)
     setNewBoundCredentialIds([])
+    setNewBoundCodexIds([])
     setCreateCredDropdownOpen(false)
     setCredSearchQuery('')
     setCreateDialogOpen(true)
@@ -226,6 +236,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
             : {}
           : { spendingLimit: newUnlimited ? null : parsedQuota, limitUnit: newLimitUnit }),
         boundCredentialIds: newBoundCredentialIds.length > 0 ? newBoundCredentialIds : null,
+        boundCodexIds: newBoundCodexIds.length > 0 ? newBoundCodexIds : null,
       },
       {
         onSuccess: () => {
@@ -241,6 +252,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
           setNewLimitUnit('usd')
           setNewUnlimited(true)
           setNewBoundCredentialIds([])
+          setNewBoundCodexIds([])
         },
         onError: (err) => toast.error(t('apiKeys.toastCreateFailed', { message: extractErrorMessage(err) })),
       }
@@ -277,6 +289,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
       data.durationDays = null // 清除有效期
     }
     data.boundCredentialIds = editBoundCredentialIds.length > 0 ? editBoundCredentialIds : null
+    data.boundCodexIds = editBoundCodexIds.length > 0 ? editBoundCodexIds : null
     updateKey(
       { id: editingKey.id, data },
       {
@@ -331,6 +344,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
       setEditLimitUnit(key.limitUnit ?? 'usd')
     }
     setEditBoundCredentialIds(key.boundCredentialIds ?? [])
+    setEditBoundCodexIds(key.boundCodexIds ?? [])
   }
 
   const resetEditExpiry = () => {
@@ -395,9 +409,11 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     return left > 0 && left <= EXPIRING_SOON_MS
   }).length
 
-  // 今日请求：后端仅提供全局按天汇总（无按 Key 拆分的按天数据），故本卡为全局口径
-  const todayStats = dailyUsageData?.find((d) => d.date === formatLocalDate(new Date(nowMs))) ?? null
-  const yesterdayStats = dailyUsageData?.find((d) => d.date === formatLocalDate(new Date(nowMs - 86_400_000))) ?? null
+  // 顶部使用全局日报，日期与各 Key 的用量统一按 UTC+8 计算。
+  const today = cstDateString(0, nowMs)
+  const yesterday = cstDateString(1, nowMs)
+  const todayStats = dailyUsageData?.find((d) => d.date === today) ?? null
+  const yesterdayStats = dailyUsageData?.find((d) => d.date === yesterday) ?? null
   const todayRequests = dailyUsageData ? todayStats?.totalRequests ?? 0 : null
   const requestsDeltaPercent =
     todayRequests !== null && yesterdayStats && yesterdayStats.totalRequests > 0
@@ -569,8 +585,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
     return Math.max(1, Math.ceil(left / 86_400_000))
   }
 
-  const boundOf = (key: ApiKeyItem) =>
-    (key.boundCredentialIds ?? []).map((id) => {
+  const boundOf = (key: ApiKeyItem) => [
+    ...(key.boundCredentialIds ?? []).map((id) => {
       const bal = credentialBalanceMap.get(id)
       return {
         label: credentialMap.get(id)?.email ?? `#${id}`,
@@ -582,7 +598,12 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
             })
           : null,
       }
-    })
+    }),
+    ...(codexOn ? (key.boundCodexIds ?? []) : []).map((id) => {
+      const account = codexMap.get(id)
+      return { label: `Codex · ${account ? codexLabel(account) : `#${id}`}`, balance: null }
+    }),
+  ]
 
   return (
     // 桌面端转为列向 flex 并锁定视口高度：ApiKeyTable 的 flex-1 依赖父级为 flex 容器，
@@ -727,7 +748,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         <UpdatedAgo dataUpdatedAt={dataUpdatedAt} />
       </Toolbar>
 
-      {/* 表格（设计稿 #p-keys .panel）：10 列 + sticky 表头 + 面板脚分页 */}
+      {/* 表格（设计稿 #p-keys .panel）：11 列 + sticky 表头 + 面板脚分页 */}
       <ApiKeyTable
         rowCount={paged.length}
         emptyLoading={isLoading}
@@ -767,6 +788,7 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
             statusTitle={statusTitleOf(apiKey)}
             expiringInDays={expiringInDaysOf(apiKey)}
             usage={usageMap.get(apiKey.id)}
+            usageReady={usageData !== undefined && !usageError}
             rpm={rpmData?.byApiKey?.[String(apiKey.id)] ?? 0}
             bound={boundOf(apiKey)}
             selected={selectedIds.has(apiKey.id)}
@@ -813,6 +835,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         setNewUnlimited={setNewUnlimited}
         newBoundCredentialIds={newBoundCredentialIds}
         setNewBoundCredentialIds={setNewBoundCredentialIds}
+        newBoundCodexIds={newBoundCodexIds}
+        setNewBoundCodexIds={setNewBoundCodexIds}
         credentials={credentials?.credentials}
         credentialBalanceMap={credentialBalanceMap}
         createCredDropdownRef={createCredDropdownRef}
@@ -849,6 +873,8 @@ export function ApiKeysPanel({ onViewDetail }: ApiKeysPanelProps) {
         setEditDurationUnit={setEditDurationUnit}
         editBoundCredentialIds={editBoundCredentialIds}
         setEditBoundCredentialIds={setEditBoundCredentialIds}
+        editBoundCodexIds={editBoundCodexIds}
+        setEditBoundCodexIds={setEditBoundCodexIds}
         editSpendingLimitInput={editSpendingLimitInput}
         setEditSpendingLimitInput={setEditSpendingLimitInput}
         editLimitUnit={editLimitUnit}

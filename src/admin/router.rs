@@ -13,15 +13,16 @@ use super::{
         create_api_key, delete_api_key, download_credential_usage_records,
         download_key_usage_records, download_usage_records, get_admin_models, get_all_usage,
         get_credential_7days_summary, get_credential_30days_summary, get_credential_models,
-        get_credential_today_summary, get_credential_usage_records, get_credential_usage_summary,
-        get_daily_usage, get_daily_usage_records, get_failure_logs, get_key_usage,
-        get_key_usage_range, get_key_usage_records, get_rpm, get_server_info, get_throttle_logs,
-        get_usage_by_model, get_usage_records, list_api_keys, reset_key_usage, update_api_key,
+        get_credential_today_summary, get_credential_usage_records, get_credential_usage_stats,
+        get_credential_usage_summary, get_daily_usage, get_daily_usage_records, get_failure_logs,
+        get_key_usage, get_key_usage_range, get_key_usage_records, get_rpm, get_server_info,
+        get_throttle_logs, get_usage_by_model, get_usage_models, get_usage_records, list_api_keys,
+        reset_key_usage, update_api_key,
     },
     changelog::get_changelog,
     chat_session_handler::{
         clear_chat_sessions, create_chat_session, delete_chat_session, get_chat_session,
-        list_chat_sessions, update_chat_session,
+        list_chat_sessions, search_chat_sessions, update_chat_session,
     },
     dump_handler::{
         clear_dump_files_handler, download_dump_archive, download_dump_file,
@@ -30,12 +31,13 @@ use super::{
     handlers::{
         add_credential, delete_credential, export_credentials, get_all_credentials, get_auth_keys,
         get_cli_protocol, get_client_token_passthrough, get_credential_balance, get_debug_logs,
-        get_dump_kiro_body, get_geo_batch, get_load_balancing_mode, get_runtime_config,
-        get_show_session_credits, get_suggestion_mode, get_thinking_as_text, get_thinking_collapse,
-        refresh_model_counts, reset_failure_count, set_auth_keys, set_cli_protocol,
-        set_client_token_passthrough, set_credential_disabled, set_credential_priority,
-        set_debug_logs, set_dump_kiro_body, set_load_balancing_mode, set_runtime_config,
-        set_show_session_credits, set_suggestion_mode, set_thinking_as_text, set_thinking_collapse,
+        get_dump_kiro_body, get_geo_batch, get_load_balancing_mode, get_redact_personal,
+        get_redact_secrets, get_runtime_config, get_show_session_credits, get_suggestion_mode,
+        get_thinking_as_text, get_thinking_collapse, refresh_model_counts, reset_failure_count,
+        set_auth_keys, set_cli_protocol, set_client_token_passthrough, set_credential_disabled,
+        set_credential_priority, set_debug_logs, set_dump_kiro_body, set_load_balancing_mode,
+        set_redact_personal, set_redact_secrets, set_runtime_config, set_show_session_credits,
+        set_suggestion_mode, set_thinking_as_text, set_thinking_collapse, test_connection,
         update_credential,
     },
     kiro_login::{
@@ -84,6 +86,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/credentials/{id}/priority", post(set_credential_priority))
         .route("/credentials/{id}/reset", post(reset_failure_count))
         .route("/credentials/{id}/balance", get(get_credential_balance))
+        .route("/credentials/{id}/test-connection", get(test_connection))
         .route("/credentials/{id}/models", get(get_credential_models))
         .route(
             "/credentials/{id}/usage/records",
@@ -108,6 +111,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/credentials/{id}/usage/summary",
             get(get_credential_usage_summary),
+        )
+        .route(
+            "/credentials/{id}/usage/stats",
+            get(get_credential_usage_stats),
         )
         .route("/credentials/{id}/throttle-logs", get(get_throttle_logs))
         .route("/credentials/{id}/failure-logs", get(get_failure_logs))
@@ -137,6 +144,14 @@ pub fn create_admin_router(state: AdminState) -> Router {
             get(get_show_session_credits).put(set_show_session_credits),
         )
         .route(
+            "/config/redact-secrets",
+            get(get_redact_secrets).put(set_redact_secrets),
+        )
+        .route(
+            "/config/redact-personal",
+            get(get_redact_personal).put(set_redact_personal),
+        )
+        .route(
             "/config/cli-protocol",
             get(get_cli_protocol).put(set_cli_protocol),
         )
@@ -151,6 +166,72 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/runtime",
             get(get_runtime_config).put(set_runtime_config),
+        )
+        .route(
+            "/config/codex-enabled",
+            get(crate::codex::admin::get_enabled).put(crate::codex::admin::put_enabled),
+        )
+        .route("/codex/accounts", get(crate::codex::admin::list_accounts))
+        .route(
+            "/codex/accounts/import",
+            post(crate::codex::admin::import_accounts),
+        )
+        .route(
+            "/codex/accounts/export",
+            post(crate::codex::admin::export_accounts),
+        )
+        .route(
+            "/codex/accounts/{id}",
+            delete(crate::codex::admin::delete_account),
+        )
+        .route(
+            "/codex/accounts/{id}/disabled",
+            post(crate::codex::admin::set_disabled),
+        )
+        .route(
+            "/codex/accounts/{id}/reset",
+            post(crate::codex::admin::reset_account),
+        )
+        .route(
+            "/codex/accounts/{id}/reset-credits",
+            get(crate::codex::admin::get_reset_credits).post(crate::codex::admin::reset_credits),
+        )
+        .route(
+            "/codex/accounts/{id}/refresh",
+            post(crate::codex::admin::refresh_account),
+        )
+        .route(
+            "/codex/accounts/{id}/official-usage",
+            get(crate::codex::admin::official_usage),
+        )
+        .route(
+            "/codex/accounts/{id}/usage/stats",
+            get(super::api_keys::get_codex_usage_stats),
+        )
+        .route(
+            "/codex/accounts/{id}/usage",
+            post(crate::codex::admin::refresh_usage),
+        )
+        .route(
+            "/codex/accounts/{id}/test",
+            post(crate::codex::admin::test_account),
+        )
+        .route(
+            "/codex/accounts/{id}/models",
+            get(crate::codex::admin::account_supported_models),
+        )
+        .route("/codex/models", get(crate::codex::admin::list_models))
+        .route(
+            "/codex/account-models",
+            get(crate::codex::admin::account_models),
+        )
+        .route(
+            "/codex/oauth/auth-url",
+            post(crate::codex::admin::start_login),
+        )
+        .route(
+            "/codex/oauth/exchange",
+            post(crate::codex::admin::finish_login),
         )
         .route("/server-info", get(get_server_info))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
@@ -173,6 +254,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/usage/daily/{date}/records", get(get_daily_usage_records))
         .route("/usage/records", get(get_usage_records))
         .route("/usage/by-model", get(get_usage_by_model))
+        .route("/usage/models", get(get_usage_models))
         .route("/usage/records/download", get(download_usage_records))
         .route("/geo/batch", get(get_geo_batch))
         // dump 落盘文件的浏览、下载与清空（列表 / 单文件 / 全量 ZIP / 清空）
@@ -211,6 +293,9 @@ pub fn create_admin_router(state: AdminState) -> Router {
                 .post(create_chat_session)
                 .delete(clear_chat_sessions),
         )
+        // 必须声明在 /chat/sessions/{id} 之前：axum 0.8 虽能区分静态段与参数段，
+        // 但把静态路径放在前面可避免阅读时误判 /search 会被当作会话 ID
+        .route("/chat/sessions/search", get(search_chat_sessions))
         .route(
             "/chat/sessions/{id}",
             get(get_chat_session)
@@ -240,6 +325,66 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn codex_export_requires_admin_and_limits_scope() {
+        use axum::{body::Body, http::Request};
+        use serde_json::json;
+        use tower_service::Service;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("accounts.json");
+        let rows = [1, 2].map(|id| {
+            json!({
+                "id": id, "email": "example.invalid", "chatgptAccountId": id.to_string(),
+                "planType": "free", "accessToken": format!("sample-{id}"),
+                "refreshToken": (id == 1).then_some("sample-refresh"),
+                "createdAt": "2026-01-01T00:00:00Z", "disabled": id == 2
+            })
+        });
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let svc = crate::codex::CodexService::new(path, None, Default::default()).unwrap();
+        let manager = MultiTokenManager::new(Config::default(), vec![], None, None, false).unwrap();
+        let state = AdminState::new(
+            Arc::new(RwLock::new("test".into())),
+            AdminService::new(Arc::new(manager)),
+        )
+        .with_codex(svc);
+        let app = create_admin_router(state);
+        let call = |auth: &str, ids: &[u64], healthy: bool, format: &str| {
+            let body = json!({"ids": ids, "healthy": healthy, "format": format});
+            let req = Request::post("/codex/accounts/export")
+                .header("x-api-key", auth)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().call(req)
+        };
+        let denied = call("wrong", &[1], false, "json").await.unwrap();
+        assert_eq!(denied.status(), 401);
+        let empty = call("test", &[], false, "json").await.unwrap();
+        assert_eq!(empty.status(), 400);
+        let res = call("test", &[1, 2], true, "json").await.unwrap();
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let one = export_body(res).await;
+        assert_eq!(one["account_id"], "1");
+        assert_eq!(one["refresh_token"], "sample-refresh");
+        assert!(one.get("stats").is_none());
+        let both = export_body(call("test", &[1, 2], false, "json").await.unwrap()).await;
+        assert_eq!(both.as_array().unwrap().len(), 2);
+        let only = export_body(call("test", &[2], false, "json").await.unwrap()).await;
+        assert_eq!(only["access_token"], "sample-2");
+        let txt = call("test", &[1, 2], false, "txt").await.unwrap();
+        assert_eq!(txt.headers()["x-export-count"], "1");
+        let bytes = axum::body::to_bytes(txt.into_body(), 4096).await.unwrap();
+        assert_eq!(&bytes[..], b"sample-refresh");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn export_body(res: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
     async fn system_prompts_require_admin_and_protect_bindings() {
         use axum::{body::Body, http::Request};
         use serde_json::json;
@@ -247,7 +392,7 @@ mod tests {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let keys = crate::model::api_key::ApiKeyManager::load(dir.join("keys.json")).unwrap();
         let key = keys
-            .create("one".into(), None, None, None, None, None)
+            .create("one".into(), None, None, None, None, None, None)
             .unwrap();
         let manager = MultiTokenManager::new(Config::default(), vec![], None, None, false).unwrap();
         let mut state = AdminState::new(

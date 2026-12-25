@@ -2,7 +2,7 @@
 use chrono::FixedOffset;
 use serde::Serialize;
 
-use super::aggregate::{DailyKey, DayTotals, cst_date_of};
+use super::aggregate::{DailyKey, DayTotals, canonical_model_name, cst_date_of};
 use super::pagination::{UsageRecordItem, UsageRecordsPage};
 use super::{ModelUsage, UsageRecord, UsageTracker, get_k_ref};
 
@@ -12,27 +12,54 @@ const MAX_DAILY_TOTAL: usize = 2000;
 /// 独立于单 Key 明细存量上限 MAX_RECORDS_PER_KEY）
 const MAX_RANGE_TOTAL: usize = 10_000;
 
-/// 使用日志查询过滤条件（按 API Key 与/或 账号过滤；None 表示不过滤该维度）
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// 使用日志查询过滤条件（按 API Key / 账号 / 模型过滤；None 表示不过滤该维度）
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UsageFilter {
     pub api_key_id: Option<u32>,
     pub credential_id: Option<u64>,
+    pub codex: Option<super::CodexIdentity>,
+    /// 归一化后的模型名（与 canonical_model_name 同口径）；None 表示不按模型过滤
+    pub model: Option<String>,
 }
 
 impl UsageFilter {
-    pub(crate) fn matches_daily_key(&self, k: &DailyKey) -> bool {
+    fn matches_daily_key_without_model(&self, k: &DailyKey) -> bool {
         self.api_key_id.is_none_or(|id| k.api_key_id == id)
+            && self.codex.is_none_or(|id| k.codex == Some(id))
             && self
                 .credential_id
                 .is_none_or(|cid| k.credential_id == Some(cid))
     }
 
-    pub(crate) fn matches_record(&self, r: &UsageRecord) -> bool {
+    fn matches_record_without_model(&self, r: &UsageRecord) -> bool {
         self.api_key_id.is_none_or(|id| r.api_key_id == id)
+            && self
+                .codex
+                .is_none_or(|id| r.codex.map(|c| c.account) == Some(id))
             && self
                 .credential_id
                 .is_none_or(|cid| r.credential_id == Some(cid))
     }
+
+    /// 模型维度过滤：原始名直接等于筛选值时短路，否则按归一化结果比较
+    fn matches_model(&self, model: &str) -> bool {
+        self.model
+            .as_deref()
+            .is_none_or(|want| model == want || canonical_model_name(model) == want)
+    }
+
+    pub(crate) fn matches_daily_key(&self, k: &DailyKey) -> bool {
+        self.matches_daily_key_without_model(k) && self.matches_model(&k.model)
+    }
+
+    pub(crate) fn matches_record(&self, r: &UsageRecord) -> bool {
+        self.matches_record_without_model(r) && self.matches_model(&r.model)
+    }
+}
+
+/// `model` 筛选值的准入规则（admin 解析与模型选项列表共用）
+pub(crate) fn is_valid_model_filter(model: &str) -> bool {
+    model.len() <= 200 && !model.chars().any(char::is_control)
 }
 
 /// 按日期汇总的用量
@@ -254,6 +281,71 @@ impl UsageTracker {
         }
     }
 
+    /// 指定时间范围与 API Key / 账号筛选下出现过的模型（归一化去重，按字典序）；
+    /// 忽略 `filter.model` 自身，供模型下拉选项使用。
+    pub fn get_usage_models(
+        &self,
+        range: Option<(&str, &str)>,
+        filter: &UsageFilter,
+    ) -> Vec<String> {
+        use std::collections::{BTreeSet, HashSet};
+        let mut models = BTreeSet::new();
+        // 日汇总：读锁止于块尾，不与 records 锁嵌套（全仓锁序保持 records → daily）
+        {
+            let daily = self.daily.read();
+            let mut seen: HashSet<&str> = HashSet::new();
+            for (k, _) in daily.iter() {
+                if !filter.matches_daily_key_without_model(k) {
+                    continue;
+                }
+                if range.is_some_and(|(from, to)| k.date.as_str() < from || k.date.as_str() > to) {
+                    continue;
+                }
+                Self::insert_canonical(&mut models, &mut seen, &k.model);
+            }
+        }
+        let utc_range =
+            range.and_then(|(from, to)| super::aggregate::cst_date_range_to_utc(from, to));
+        // 明细：单独取锁；下拉选项不要求两源同一快照
+        let records = self.records.read();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for r in records.iter() {
+            if !filter.matches_record_without_model(r) {
+                continue;
+            }
+            match (utc_range, range) {
+                (Some((start, end)), _) => {
+                    if r.created_at < start || r.created_at >= end {
+                        continue;
+                    }
+                }
+                (None, Some((from, to))) => {
+                    let date = cst_date_of(&r.created_at);
+                    if date.as_str() < from || date.as_str() > to {
+                        continue;
+                    }
+                }
+                (None, None) => {}
+            }
+            Self::insert_canonical(&mut models, &mut seen, &r.model);
+        }
+        models.into_iter().collect()
+    }
+
+    /// 归一化并入集：同一原始模型名只归一化一次；调用方按准入规则过滤
+    fn insert_canonical<'a>(
+        models: &mut std::collections::BTreeSet<String>,
+        seen: &mut std::collections::HashSet<&'a str>,
+        raw: &'a str,
+    ) {
+        if seen.insert(raw) {
+            let name = canonical_model_name(raw);
+            if is_valid_model_filter(&name) {
+                models.insert(name);
+            }
+        }
+    }
+
     /// 按 CST（UTC+8）日期聚合所有请求，返回按日期降序的汇总列表
     ///
     /// 读日汇总而非明细缓冲：已结束的日期不会随新请求到来而减少。
@@ -262,7 +354,7 @@ impl UsageTracker {
         self.get_daily_summaries_filtered(UsageFilter::default())
     }
 
-    /// 按 CST（UTC+8）日期聚合满足过滤条件（API Key / 账号）的请求，返回按日期降序的汇总列表
+    /// 按 CST（UTC+8）日期聚合满足过滤条件（API Key / 账号 / 模型）的请求，返回按日期降序的汇总列表
     pub fn get_daily_summaries_filtered(&self, filter: UsageFilter) -> Vec<DailySummary> {
         use std::collections::BTreeMap;
         let mut map: BTreeMap<String, DayTotals> = BTreeMap::new();
@@ -288,7 +380,7 @@ impl UsageTracker {
         result
     }
 
-    /// 按模型聚合日汇总：range 为 CST 闭区间 [from, to]，None 表示不限日期；叠加 API Key / 账号过滤。
+    /// 按模型聚合日汇总：range 为 CST 闭区间 [from, to]，None 表示不限日期；叠加 API Key / 账号 / 模型过滤。
     /// 读日汇总而非明细缓冲，只含已完成请求，不受明细截断影响；按 credits 降序。
     pub fn get_model_summaries_filtered(
         &self,
@@ -304,7 +396,9 @@ impl UsageTracker {
             if range.is_some_and(|(from, to)| k.date.as_str() < from || k.date.as_str() > to) {
                 continue;
             }
-            map.entry(k.model.clone()).or_default().merge(t);
+            map.entry(canonical_model_name(&k.model))
+                .or_default()
+                .merge(t);
         }
         let mut result: Vec<ModelUsage> = map
             .into_iter()
@@ -408,7 +502,7 @@ impl UsageTracker {
         )
     }
 
-    /// 单日/区间明细共用管线：按 API Key / 账号过滤 + CST 日期闭区间过滤（YYYY-MM-DD 字典序即时间序）
+    /// 单日/区间明细共用管线：按 API Key / 账号 / 模型过滤 + CST 日期闭区间过滤（YYYY-MM-DD 字典序即时间序）
     /// → 降序排序 → 按上限截断 → 分页 → DTO 映射
     #[allow(clippy::too_many_arguments)]
     fn paginate_records_in_range(
@@ -450,7 +544,7 @@ impl UsageTracker {
                     {
                         break;
                     }
-                    if !filter.matches_record(r) || !matches_date(r.created_at) {
+                    if !matches_date(r.created_at) || !filter.matches_record(r) {
                         continue;
                     }
                     matched_indices.push(idx);
@@ -477,7 +571,7 @@ impl UsageTracker {
                 // 非单调回退路径（如单测手工插入乱序时间戳）：仅收集 (idx, ts) 排序，仍只克隆当前页
                 let mut matched: Vec<(usize, chrono::DateTime<chrono::Utc>)> = store
                     .iter_indexed()
-                    .filter(|(_, r)| filter.matches_record(r) && matches_date(r.created_at))
+                    .filter(|(_, r)| matches_date(r.created_at) && filter.matches_record(r))
                     .map(|(idx, r)| (idx, r.created_at))
                     .collect();
                 matched.sort_unstable_by_key(|&(idx, ts)| (std::cmp::Reverse(ts), idx));
@@ -520,7 +614,11 @@ impl UsageTracker {
                 let credits_saved = r
                     .credits_used
                     .map(|cu| r.estimated_cost * get_k_ref(&r.model) - cu);
+                let is_codex = r.codex.is_some();
                 UsageRecordItem {
+                    api_key_id: r.api_key_id,
+                    api_key_name: None,
+                    api_key_masked: None,
                     model: r.model,
                     input_tokens: r.input_tokens,
                     output_tokens: r.output_tokens,
@@ -531,7 +629,7 @@ impl UsageTracker {
                     cache_creation_input_tokens: r.cache_creation_input_tokens,
                     created_at: r.created_at,
                     credential_id: r.credential_id,
-                    credential_label,
+                    credential_label: r.codex_account_label.or(credential_label),
                     client_ip: r.client_ip,
                     effort: r.effort,
                     first_token_ms: r.first_token_ms,
@@ -542,6 +640,8 @@ impl UsageTracker {
                     outcome: r.outcome,
                     error_message: r.error_message,
                     protocol: r.protocol,
+                    pricing: None,
+                    is_codex,
                 }
             })
             .collect();

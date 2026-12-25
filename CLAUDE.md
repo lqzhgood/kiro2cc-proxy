@@ -4,54 +4,64 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-kiro2cc-proxy 是一个 Rust 代理服务，将 Anthropic Claude API 请求转换为 Kiro（AWS Q Developer）API 请求，使 Claude Code / Codex CLI / 任意 OpenAI SDK 客户端能够使用 Kiro 账号上的模型。技术栈：Rust 2024 edition + axum 0.8 + tokio + reqwest，前端（web-ui/admin-ui、web-ui/user-ui，React + Vite）构建产物经 rust-embed 嵌入二进制。
+kiro2cc-proxy 是一个 Rust 2024（axum 0.8 + tokio + reqwest）代理。客户端协议和上游账号池是两个独立维度：Anthropic Messages、OpenAI Chat Completions 和 Responses 默认经 Kiro，也可直连 Codex。管理端和用户端用 React + Vite，发布时由 rust-embed 嵌入同一个二进制。
 
 ## 常用命令
 
+以下命令从仓库根目录运行。CI 使用 Rust stable、Node.js 22、pnpm 9 和 Python 3。只做 Rust 检查时可建空 `dist`；需要打开页面或打包时，必须先构建两个前端。debug 从磁盘读取构建产物，release 在编译时嵌入。
+
 ```bash
-# 完整构建（前端 + cargo release），首次约 5~15 分钟
-./build-mac.sh            # macOS：web-ui/admin-ui → web-ui/user-ui → cargo build --release
-./build-and-run-mac.sh    # 构建后直接启动
-.\build-windows.ps1       # Windows
-
-# 仅 Rust
-cargo check               # 快速类型检查
-cargo build               # debug；rust-embed 从磁盘读 dist，前端改动无需重编 Rust
-cargo build --release     # release；web-ui/*/dist 编译期内嵌，dist 缺失会失败
-
-# 前端（产物必须存在，否则 release 构建失败）
-# build-mac.sh 本地用 npm + registry.npmmirror.com；CI 用 pnpm（admin-ui）/ npm（user-ui）
-cd web-ui/admin-ui && npm install && npm run build
-#   admin-ui 另有：pnpm test（node --test scripts/*.test.mjs，8 个用例文件，需先 build）
-#                 pnpm check:contrast（python3 scripts/theme-contrast.py --check，CI 必过）
-cd web-ui/user-ui  && npm install && npm run build
-
-# 测试（当前约 1500 个 #[test] / #[tokio::test]；模块内 #[cfg(test)] mod tests，大型模块用例放 tests/ 子目录）
-cargo test                                        # 全部
-cargo test <name-substring>                       # 单个/一组，如 cargo test additional_model_request_fields
-cargo llvm-cov --lcov --output-path lcov.info     # CI 覆盖率跑法（须先构建两套前端）
-
-# 代码检查（提交前必须 clean；clippy 须带 --all-targets 覆盖测试代码，与 CI 一致）
-cargo fmt
+# 仅 Rust：没有前端产物时先创建占位目录（不清空现有产物）
+mkdir -p web-ui/admin-ui/dist web-ui/user-ui/dist
+cargo check
+cargo build
+cargo fmt --all -- --check
 cargo clippy --all-targets
+cargo test
+cargo test codex
+cargo test admin::api_keys::usage_stats_tests::codex_today_returns_one_calendar_day -- --exact
 
-# 运行
-./run-local-service-mac.sh   # 首次运行有配置向导，配置落在 app/config/
-./run-debug-mac.sh           # RUST_LOG=debug + debug 编译，读 app/config/
+# 前端：与 CI 一致。两个 build 都先执行 tsc -b
+(cd web-ui/admin-ui && pnpm install && pnpm build)
+(cd web-ui/user-ui && npm install && npm run build)
+(cd web-ui/admin-ui && pnpm test && pnpm check:contrast)
+(cd web-ui/admin-ui && node --test scripts/codex-files.test.mjs)
+(cd web-ui/admin-ui && node --test --test-name-pattern='预览和回导限制含边界值' scripts/codex-files.test.mjs)
+
+# 前端开发服务器：按需在独立终端启动
+(cd web-ui/admin-ui && pnpm dev)
+(cd web-ui/user-ui && npm run dev)
+
+# 后端：复用本地脚本的配置目录；前端构建完成后才能打包完整 UI
 cargo run -- --config app/config/config.json --credentials app/config/credentials.json
+cargo build --release
+
+# 发布脚本测试、覆盖率（需 cargo-llvm-cov 和 llvm-tools-preview）、性能基准
+python3 scripts/test_extract_release_notes.py
+cargo llvm-cov --lcov --output-path lcov.info
+cargo test --release perf_bench::run_all_benchmarks -- --ignored --nocapture
 ```
 
-注意配置路径：默认读工作目录的 `config.json` / `credentials.json`（`Config::default_config_path`），`--config` / `--credentials` 覆盖；配置为 camelCase JSON，`config.example.json` 可作模板。`port` 默认 `8080`，本地启动脚本向导默认写入 `5678`。
+完整构建：macOS 用 `./build-mac.sh`，Windows PowerShell 用 `.\build-windows.ps1`。两者均用 npm 构建前端，再执行 Rust release 构建；macOS 脚本按哈希复用未变的 `dist`。已有 `app/config/config.json` 时可用 `./run-debug-mac.sh` 调试，默认 `RUST_LOG=debug`。
+
+**启动脚本会终止占用配置端口的进程**，不区分是否属于本项目。确认端口归属后再用 `./run-local-service-mac.sh` 或 `.\run-local-service-windows.ps1`（首次有配置向导）；`./build-and-run-mac.sh` 和 `.\build-and-run-windows.ps1` 也会调用它们。只需验证编译时用构建命令，不跑启动脚本。
+
+环境变量测试沿用 `src/model/config.rs` 中 `KIRO_CONFIG_ENV_TEST_CHILD` 的子进程重执行方式，避免在并行测试进程内调用 `set_var`。基准文件 `src/perf_bench.rs` 也提供测试用 EventStream 帧构造器。
 
 前端联调注意 vite 代理端口不一致：`web-ui/admin-ui` 代理 `/api`、`/v1` → `localhost:5678`；`web-ui/user-ui` 只代理 `/api` → `localhost:8080`，与后端实际端口不符时需改 `vite.config.ts`。
 
 ## 架构
 
-### 源码布局
+### 请求入口与上游选择
+
+`src/main.rs` 装配共享状态：Admin 测试连接与推理请求共用同一 `Arc<KiroProvider>`，否则会分裂并发信号量和端点限流桶。Codex 账号池始终加载，`codexEnabled`（默认关闭）控制是否参与分流。
+
+`src/anthropic/router.rs` 的 `/v1` 和 `/cc/v1` 受保护路由共用 `auth_middleware`。客户端使用 `x-api-key` 或 `Authorization: Bearer` 传入 API Key，不是管理密码。中间件检查有效期、额度和绑定，生成 `ApiKeyContext`；绑定的系统提示词在请求作用域内生效，WebSearch 续轮通过 `handlers/bridge.rs` 传递首轮快照。
 
 - `src/anthropic/` — 协议层：`router.rs`（端点装配）、`middleware.rs`（认证/RPM/用量）、`handlers/`（`post_messages`、`post_messages_cc`、`nonstream`、`stream`、`helpers`）、`converter/`（请求转换）、`stream/`（SSE 状态机）、`types.rs`、`websearch.rs`
   - `stream/` 内部：`state.rs`（状态流转）、`context/`（流式请求上下文与 usage 聚合）、`thinking*.rs`（thinking 标签重建）、`calib.rs`（客户端 token 展示口径）、`credits_footer.rs`（会话 credits 汇总，opt-in）、`echo_guard.rs`（剔除模型回声的 system-reminder）
-- `src/openai/` — OpenAI 兼容层，翻译后调用 `anthropic::handlers::post_messages`，不改动 anthropic 实现
+- 四个推理入口 `post_messages`、`post_messages_cc`、`post_chat_completions`、`post_responses` 先用原始请求体调用 `src/codex/mod.rs::route`。开关开启、模型命中 `codex/models.rs` 且有未禁用账号时，直接进入 Codex；`service.rs::send` 再按 `bound_codex_ids` 选账号。仅绑定 Codex 的 Key 不能回退到 Kiro。
+- 未直连时，`src/openai/handlers.rs` 将 Chat/Responses 转为 Messages，经 `forward_to_anthropic` 调用 `post_messages_inner`，不再次分流。`ApiProtocol::OpenAi` 保留用量来源，响应还原客户端模型名。修改适配时同时检查流式与非流式返回。
 - `src/kiro/` — 上游客户端：`provider/`（发送、重试、故障转移、并发信号量）、`token_manager/`（多账号池、保活）、`parser/`（二进制帧解码）、`model/`（请求/事件/凭据类型）、`endpoint.rs`（4 个限流桶）
 - `src/cache/` — prompt cache 记账：`mod.rs`（四层降级链 `select_final_usage`）、`fingerprint.rs`（账号级前缀指纹）、`breakpoint.rs`（cache_control 断点模拟）、`simulation.rs`（比例兜底）、`cache_miss_diag.rs`（credits 反推命中率 <80% 时的失配诊断）
 - `src/model/` — 配置、API Key、用量、RPM、限流/失败日志、geo、chat_session；`usage/` 子模块拆 `aggregate`/`daily`/`export`/`outcome`/`pagination`/`pricing`
@@ -64,7 +74,7 @@ cargo run -- --config app/config/config.json --credentials app/config/credential
 
 端点装配（`src/anthropic/router.rs` + `src/main.rs`）：`/v1/models`、`/v1/models/{model_id}`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/chat/completions`、`/v1/responses`、`/cc/v1/messages`（300s deadline）、`/cc/v1/messages/count_tokens`；公开 `GET /`（HEAD 探活）、`/v1/ping`、`/api/hello`；`admin_psw` 非空时再挂 `/api/admin`、`/admin`、`/api/user`、`/user`。
 
-### 请求链路（Anthropic 协议层）
+### Kiro 请求链路（不含 Codex 直连）
 
 ```
 Client (Anthropic format)
@@ -92,10 +102,13 @@ Client (Anthropic SSE format)
 
 ### 关键设计点
 
-- **OpenAI 兼容层（`src/openai/`）是外挂适配器**：把 `/v1/chat/completions`、`/v1/responses` 的 OpenAI 请求翻译成 Anthropic Messages 请求后，复用 `anthropic::handlers::post_messages` 走完整下游链路，再把响应转回 OpenAI 格式。不改动 anthropic 模块任何实现（有意取舍，代价是 SSE 多一次解析/再编码）。
-- **Kiro 上游 4 个端点对应 4 个独立限流桶**（`src/kiro/endpoint.rs`）：ide / runtime / codewhisperer / amazonq；桶级 429 状态按 `(credential_id, endpoint)` 二元组隔离在 `EndpointBucketRegistry`，单次 429 封禁 30s。
-- **模型映射按关键词**（`converter/model.rs::map_model`）：请求模型名含 `sonnet`/`opus`/`haiku`/`gpt`/`fable` 等关键词即路由到对应 Kiro 模型，版本号（如 4.5、4.6、4.7、4.8、5、5.5）决定具体代际；未明确指定版本时 opus 兜底 4.6；未命中关键词的模型 ID 剥离 `-thinking` 后透传。
+- **模型发现与请求分流不同**：`GET /v1/models` 优先用 Kiro 的有效缓存，刷新失败时先用旧缓存，再回退到 `build_model_list()`。启用 Codex 且有未禁用账号时，`get_models` 用 Codex 模型表替换同名项。管理端的 Codex 列表则由 `AccountModels::from_catalog` 取实际账号清单与支持表的交集。
+- **Codex 用量归属**：`src/codex/handlers.rs::finish` 按最终账号记录成功请求；`CodexIdentity` 用编号和创建时间区分账号，不能只按编号聚合。`src/model/usage/credential_stats/codex.rs` 按北京时间聚合本地用量；`src/codex/service/official.rs` 返回 UTC 日汇总，管理端「今日」从 7 天数据中过滤 UTC 当天，周额度估算仍用完整窗口。
+- **Kiro 上游 4 个端点对应 4 个独立限流桶**（`src/kiro/endpoint.rs`）：ide / runtime / codewhisperer / amazonq；桶级 429 状态按 `(credential_id, endpoint)` 二元组隔离在 `EndpointBucketRegistry`，单次 429 封禁 30s。重试先在同一账号内轮询端点、再换账号：`provider/retry.rs::select_endpoint` 以 `attempt % 端点数` 为起点轮询并跳过被封禁的桶（不消耗切账号配额）；默认序 ide → runtime → codewhisperer → amazonq，账号 `endpoint` 字段可声明首选（`credentials/methods.rs::effective_endpoints`）。
+- **模型映射按关键词**（`converter/model.rs::map_model`）：请求模型名含 `sonnet`/`opus`/`haiku`/`gpt`/`fable` 等关键词即路由到对应 Kiro 模型，版本号（如 4.5、4.6、4.7、4.8、5、5.5、5.6）决定具体代际；未明确指定版本时 opus 兜底 4.6；未命中关键词的模型 ID 剥离 `-thinking` 后透传。
 - **OpenAI 层是另一套映射**（`src/openai/model_map.rs::map_model`）：只处理客户端模型的请求方向（`gpt-5-codex` / `gpt-5.1-codex` → `gpt-5.6-terra`、`gpt-5.1-codex-max` → `gpt-5.6-luna`；`gpt-5.6-` / `gpt-6.` / `gpt-6-` / `claude-` 前缀透传；未知 `gpt-*` 兜底 terra 并 WARN），响应体 `model` 必须回写客户端原始名，否则 Codex 告警。改模型路由时两处都要看。
+- **新增 Kiro 模型**：核对 `converter/model.rs::map_model`、`handlers/models.rs::build_model_list`、`converter/fields.rs::model_max_output_tokens`、`converter/thinking.rs::additional_fields_skipped`、`cache/breakpoint.rs::min_cacheable_tokens`。`model/usage/pricing.rs` 的 Kiro 用量估算与 `admin/model_pricing.rs` 的 Kiro 展示价分开维护。
+- **新增 Codex 模型**：核对 `src/codex/models.rs::MODELS` 和 `src/admin/model_pricing.rs::codex_model_pricing`。后者不只用于展示，`src/model/usage/pricing.rs::calculate_codex_cost` 也读取它；普通输入需扣掉缓存读取，未收录的模型估算为 0。
 - **模型名含 `thinking` 时覆写 thinking 配置**（`handlers/helpers.rs::override_thinking_from_model_name`）：opus 4.6+ 覆写为 adaptive（并补 `output_config.effort=high`），其余为 enabled，budget 固定 20000。
 - **thinking 走两条互斥轨道，不得叠加**：`enabled` 由 `converter/thinking.rs::generate_thinking_prefix` 在 history[0] 注入 `<thinking_mode>enabled</thinking_mode><max_thinking_length>N</max_thinking_length>` 文本标签，`stream/thinking*.rs` 再从文本流重建 thinking 块；`adaptive` 在支持原生字段时不注入标签，由 `converter/fields.rs` 写入原生 `thinking: {type: adaptive}`，上游以 `reasoningContentEvent` 返回（`stream/context/native.rs`）；Claude 4.5 不接受原生字段，`adaptive` 回退至相同的 `enabled` 文本协议，预算缺省 20000、显式值上限 24576。账号级 `thinkingAdaptive` 开关在 provider 层按实际选中账号裁决（`helpers.rs::resolve_effective_thinking`），converter 层不持有凭据，账号关闭时同样剥离回退标签。对已走文本协议的请求叠加原生字段会让两套控制信号同时出现、客户端规则遵从度回退（v3.4.1 实测）；`gpt-5.6-luna` 两轨都不走（上游恒返回 `thinking=0`）。
 - **additionalModelRequestFields 有"模型代际 × 字段"约束矩阵**：max_tokens 下限 1024 对全部 Claude 代际生效，上限按代际分 128K/64K 档；4.5 代际与 qwen3-coder-next / glm-5 / deepseek-3.2 / minimax-m2.5 / kimi-k3 / grok-4.7 / amazon-ergo 整体跳过该字段（`converter/thinking.rs::additional_fields_skipped`；minimax-m2.1 是不跳过的对照组）；Claude 系发 `output_config.effort`（兜底 `low`，为压 TTFB 从 high 下调），GPT 系改发 `reasoning.effort`（兜底 `high`）；OpenAI 层的 low / medium / high 推理强度会原样写入这两个字段。详见 `converter/fields.rs::build_additional_model_request_fields` 注释与 `docs/源码全景解析.md` 难点 8。
@@ -108,9 +121,10 @@ Client (Anthropic SSE format)
 
 ### 配置与运行时
 
-- `config.json` + `credentials.json` 默认在工作目录（`--config` / `--credentials` 覆盖），字段为 camelCase；环境变量可覆盖配置（`Config::apply_env_overrides`，如 `ADMIN_PSW`、`PORT`、`PROXY_URL`，容器化部署用）。
-- `admin_psw` 非空才启用 Admin API/UI 与 User API/UI；为空时只暴露 Anthropic/OpenAI 端点。
-- 运行时状态全部落在配置文件同目录：`api_keys.json`、`api_key_usage.json`、`api_key_id_counter.json`、`throttle_log.json`、`failure_log.json`、`prompt_cache.json`、`chat_sessions/`、`kiro_*.json`、`ip2region_v4.xdb`（可选覆盖文件，缺省使用内嵌数据；本地部署即 `app/config/`），敏感文件已 gitignore。
+- 直接启动默认读工作目录的 `config.json` 和 `credentials.json`，监听 `127.0.0.1:8080`。配置字段为 camelCase，参考 `config.example.json`；`Config::apply_env_overrides` 再应用 `ADMIN_PSW`、`PORT`、`PROXY_URL` 等环境变量。本地脚本使用 `app/config/`，向导默认端口 `5678`；Compose 将宿主机 `./data` 挂到 `/app/config`。
+- `adminPsw` 缺失或全为空白时，管理端和用户端的 API/UI 都不挂载，`ApiKeyManager` 和 `UsageTracker` 也不加载。此时探活可成功，但受保护路由仍返回 401。首次接入需设置管理密码、添加上游账号并在管理端创建客户端 API Key。
+- `--config` 的父目录存放 API Key、用量、Codex 账号、日志、会话和缓存快照等。`--credentials` 的父目录由 `MultiTokenManager::cache_dir` 解析，存放 `kiro_stats.json`、`kiro_id_counter.json`、`kiro_balance_cache.json` 和 `kiro_model_seen.json`。两条路径可以分离；缺失或空的 Kiro 凭据文件按空账号池加载。
+- `src/http_server.rs` 停止接收新连接后给在途连接 15 秒排空，`main.rs` 等待维护任务并刷新持久化状态。改动编号分配时保留启动期的历史用量和绑定编号校准，避免删除后复用旧 ID。
 
 ### 运行时行为开关（`Config` + `main.rs` 全局 setter）
 
@@ -123,8 +137,9 @@ Client (Anthropic SSE format)
 | `outputTokensIncludeThinking` | `false` | 客户端 output_tokens 是否含 thinking（Anthropic 官方口径为包含） |
 | `thinkingAsText` / `thinkingCollapse` | `true` / `true` | 出站 thinking 改写为 text 块 / 结束后折叠为可折叠块（仅 Claude Code 入口；回传历史时自动剥离，上游看不到） |
 | `showSessionCredits` | `false` | 回复末尾附 turn/session credits 汇总（`stream/credits_footer.rs`） |
+| `redactSecrets` / `redactPersonal` | `false` / `false` | 隐私脱敏：发往上游前把密钥类 / 个人信息类内容替换为确定性占位符 `{{KIND_xxxxxxxx}}`，响应（非流式、SSE、工具参数）自动还原；原文只存内存；开启但引擎不可用返回 503 不转发；Codex 直连路径尚不支持脱敏，开关开启时 Codex 模型请求返回 503。实现在 `src/redact/`，HMAC 密钥落 `redact.key`（已 gitignore） |
 | `forwardSuggestionMode` | `false` | Claude Code 输入建议请求（末条含 `[SUGGESTION MODE`）默认拦截返回空、不转发不计费 |
-| `writeChunkingMaxLines` | 非 0 | 工具参数分块写入行数上限；设 0 关闭，大块参数可能触发上游约 240s 重置 |
+| `writeChunkingMaxLines` | `300` | 工具参数分块写入行数上限；设 0 关闭，大块参数可能触发上游约 240s 重置 |
 | `modelsOfficialAliases` | `false` | `/v1/models` 为点号 ID 追加连字符别名，供下游网关生成映射 |
 | `promptCacheAccounting` | `false` | 用 cache_control 断点模拟取代前缀估算（`cache/breakpoint.rs`） |
 | `dumpKiroBody` | `false` | 请求体落盘 `app/config/kiro-body-dump/`，排障用，用完关闭 |
@@ -132,11 +147,11 @@ Client (Anthropic SSE format)
 
 ## 开发约定（来自 openspec/project.md）
 
-- `cargo fmt` + `cargo clippy` clean 后才可提交
+- 提交前用 `cargo fmt --all -- --check` 和 `cargo clippy --all-targets` 检查；需要改写格式时才运行 `cargo fmt`。
 - **打 tag 必须同步版本号（强约束）**：创建 vX.Y.Z tag 前，必须先提交 `chore: 发布 vX.Y.Z`，同步更新 `Cargo.toml` 的 `version` 与 `Cargo.lock`（运行 `cargo check` 刷新），并同步更新 `src/admin/changelog_data.rs` 中的版本条目（否则 `is_latest` 高亮失效）。禁止在版本号未同步的情况下打 tag；CI `build.yaml` pre-check 会校验 tag 与 `Cargo.toml` version，不一致即失败；release notes 由 `scripts/extract_release_notes.py` 从 `changelog_data.rs` 提取，该版本缺失或条目解析失败同样在 pre-check 阶段失败
 - 不引入新外部 crate（能用已有依赖解决的不新增）
-  - **例外**：`crc32fast`（EventStream 帧的硬件加速增量 CRC32，`src/kiro/parser/`）；`hyper` / `hyper-util` / `tower-service` / `tokio-util` 原为 axum 的间接依赖，提升为直接依赖以支持自实现 HTTP server 的有界优雅停机（`src/http_server.rs`）
-  - 已移除 `ip2region` crate：IP 归属地改为 `src/model/geo.rs` 自实现 XDB 查询，数据内嵌自 `assets/ip2region_v4.xdb`
+  - **例外**：`crc32fast`（EventStream 帧的硬件加速增量 CRC32，`src/kiro/parser/`）；`hyper` / `hyper-util` / `tower-service` / `tokio-util` 原为 axum 的间接依赖，提升为直接依赖以支持自实现 HTTP server 的有界优雅停机（`src/http_server.rs`）；`regex` 原为间接依赖，提升为直接依赖用于隐私脱敏规则匹配（`src/redact/rules.rs`）
+  - 使用 `src/model/geo.rs` 在本地查询 IP 归属地。启用管理功能时，服务每次监听成功后异步下载官方 IPv4 XDB，校验通过后替换同名文件。下载失败沿用有效旧库，无可用库时只显示 IP。`assets/ip2region_v4.xdb` 仅用于测试和基准。
 - 改动局限于最小必要范围，不做无关重构
 - 所有公开行为变更需同步更新单元测试（`#[cfg(test)] mod tests`；大型模块用例放所属模块的 `tests/` 子目录，如 `src/anthropic/converter/tests/`）
 - Commit 遵循 Conventional Commits（feat/fix/refactor/docs/style/chore），提交信息用中文
@@ -152,8 +167,8 @@ Client (Anthropic SSE format)
 - 文档时效性：`docs/代码速查表.md`、`docs/源码全景解析.md` 中部分路径仍是拆分前的单文件写法（如 `src/kiro/provider.rs`、`src/anthropic/converter.rs`、`src/model/usage.rs`），以实际源码树为准；`docs/高并发优化状态报告.md` 已废弃（所述分支未合并）
 - `docs/Kiro缓存与状态管理解析.md`、`docs/Claude_Code_提示词缓存分析.md` — prompt cache / 状态管理专题
 - `docs/troubleshooting/`、`docs/部署指南_*.md` — 排障与部署（VPS / Zeabur / NewAPI）
-- `scripts/test-cache-effectiveness.sh` — 用 admin API 的 `creditsUsed` 反算实测缓存命中率
-- `openspec/project.md` — 项目上下文与开发约定
+- `scripts/test-cache-effectiveness.sh` — 受控实验：同一 session 连发两条相同请求，对比日志 `[usage] 入库` 的 `effective_rate`（反算实测命中率的是根目录 `test-cache.sh`）
+- `openspec/project.md` — 项目上下文与开发约定；`openspec/specs/<capability>/spec.md` 为各能力现行规范（converter、anthropic-streaming、kiro-retry-concurrency、cache、openai-compat 等），`openspec/changes/<name>/` 为进行中变更、`archive/` 为已归档
 - `.claude/skills/cache-credits-analyzer/` — 分析访问日志计算 prompt cache 节省 credits 的 skill
 
 根目录 `AGENTS.md` 是本文件的逐字节镜像，已 gitignore（未纳管）；修改 `CLAUDE.md` 后需手动同步。

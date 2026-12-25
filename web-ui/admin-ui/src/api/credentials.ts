@@ -1,8 +1,18 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 import axios from 'axios'
+import i18n from '@/i18n'
 import { storage } from '@/lib/storage'
-import { createUnauthorizedController, runAdminPasswordUpdate } from '@/lib/admin-auth'
+import {
+  createUnauthorizedController,
+  retryAfterSeconds,
+  runAdminPasswordUpdate,
+} from '@/lib/admin-auth'
 import { downloadFile } from '@/lib/download'
+import { toast } from '@/lib/toast'
+import {
+  parseTestConnectionBlock,
+  type TestConnectionEvent,
+} from '@/lib/test-connection'
 import type {
   CredentialsStatusResponse,
   BalanceResponse,
@@ -29,12 +39,14 @@ import type {
   DailySummary,
   CredentialDaySummary,
   CredentialRangeSummary,
+  CredentialUsageStats,
   CredentialUsageSummary,
   ThrottleLogsResponse,
   FailureLogsResponse,
   ModelsResponse,
   ChatSession,
   ChatSessionMeta,
+  ChatSessionSearchHit,
   ReleaseNotesResponse,
   DumpFilesResponse,
   DumpClearResponse,
@@ -43,7 +55,7 @@ import type {
 } from '@/types/api'
 
 // 创建 axios 实例
-const api = axios.create({
+export const api = axios.create({
   baseURL: '/api/admin',
   headers: {
     'Content-Type': 'application/json',
@@ -54,6 +66,10 @@ const unauthorizedController = createUnauthorizedController(storage)
 
 export function registerUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedController.register(handler)
+}
+
+export function registerRateLimitedHandler(handler: ((seconds: number | null) => void) | null): void {
+  unauthorizedController.registerRateLimited(handler)
 }
 
 export function resetUnauthorizedNotice(): void {
@@ -86,14 +102,28 @@ api.interceptors.request.use((config) => {
   return config
 })
 
-// 响应拦截器：服务端返回 401 时清理失效的本地密码并通知回到登录页
+// 响应拦截器：401 清理失效的本地密码并通知回到登录页；429（管理密码连续输错锁定）
+// 保留本地密码但同样回到登录页展示锁定倒计时，避免面板内所有请求静默失败
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    unauthorizedController.handleError(error)
+    if (!unauthorizedController.handleError(error)) {
+      if (unauthorizedController.handleRateLimited(error)) {
+        toast.error(
+          i18n.t('login.tooManyAttempts', {
+            seconds: retryAfterSeconds(error) ?? 60,
+          })
+        )
+      }
+    }
     return Promise.reject(error)
   }
 )
+
+function accountFilter(id: number | null | undefined) {
+  if (id == null) return {}
+  return { [id < 0 ? 'codex_account_id' : 'credential_id']: Math.abs(id) }
+}
 
 // 获取所有凭据状态
 export async function getCredentials(): Promise<CredentialsStatusResponse> {
@@ -255,6 +285,20 @@ export async function setShowSessionCredits(enabled: boolean): Promise<{ success
   return data
 }
 
+// 获取/设置隐私脱敏开关（secrets 密钥类 / personal 个人信息类）
+export async function getRedact(kind: 'secrets' | 'personal'): Promise<{ enabled: boolean }> {
+  const { data } = await api.get<{ enabled: boolean }>(`/config/redact-${kind}`)
+  return data
+}
+
+export async function setRedact(
+  kind: 'secrets' | 'personal',
+  enabled: boolean,
+): Promise<{ success: boolean; message: string }> {
+  const { data } = await api.put<{ success: boolean; message: string }>(`/config/redact-${kind}`, { enabled })
+  return data
+}
+
 // 获取全局 kiro-cli 请求形态开关
 export async function getCliProtocol(): Promise<{ enabled: boolean }> {
   const { data } = await api.get<{ enabled: boolean }>('/config/cli-protocol')
@@ -408,7 +452,8 @@ export function downloadUsageRecordsCsv(
 ): Promise<void> {
   const params: Record<string, string> = { from, to }
   if (filter?.apiKeyId != null) params.api_key_id = String(filter.apiKeyId)
-  if (filter?.credentialId != null) params.credential_id = String(filter.credentialId)
+  if (filter?.model) params.model = filter.model
+  for (const [key, id] of Object.entries(accountFilter(filter?.credentialId))) params[key] = String(id)
   return downloadFile('/api/admin/usage/records/download', params, `usage-logs-${from}_${to}.csv`)
 }
 
@@ -462,6 +507,18 @@ export async function getCredentialRangeSummary(
   return data
 }
 
+// 获取单账号用量详情统计（days：0 表示全部）
+export async function getCredentialUsageStats(
+  id: number,
+  days: number
+): Promise<CredentialUsageStats> {
+  const { data } = await api.get<CredentialUsageStats>(
+    `/credentials/${id}/usage/stats`,
+    { params: { days } }
+  )
+  return data
+}
+
 // ============ RPM 监控 ============
 
 // 获取实时 RPM 数据
@@ -497,10 +554,75 @@ export async function getCredentialModels(id: number): Promise<ModelsResponse> {
   return data
 }
 
+// ============ 测试连接 ============
+
+export type { TestConnectionEvent }
+
+/**
+ * 测试连接：只发往指定账号，流式返回增量文本与统计。
+ *
+ * EventSource 不支持自定义请求头，故与 playground/stream.ts 一样用 fetch + ReadableStream 解析 SSE。
+ */
+export async function streamCredentialTest(
+  id: number,
+  model: string,
+  handlers: { onEvent: (event: TestConnectionEvent) => void; signal?: AbortSignal }
+): Promise<void> {
+  const res = await fetch(
+    `/api/admin/credentials/${id}/test-connection?model=${encodeURIComponent(model)}`,
+    {
+      headers: {
+        'x-api-key': storage.getApiKey() ?? '',
+        Accept: 'text/event-stream',
+      },
+      signal: handlers.signal,
+    }
+  )
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  if (!res.body) throw new Error('Empty response body')
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  // 后端所有收尾路径都会发 done 或 error；没收到说明流被中途截断
+  let ended = false
+  const dispatch = (event: TestConnectionEvent | null) => {
+    if (!event) return
+    if (event.event === 'done' || event.event === 'error') ended = true
+    handlers.onEvent(event)
+  }
+  for (;;) {
+    const { done, value } = await reader.read()
+    // 对拼接后的整段缓冲做换行归一化，避免 "\r" 与 "\n" 被切到两个 chunk 时漏替换
+    buffer = (buffer + decoder.decode(value, { stream: !done })).replace(/\r\n/g, '\n')
+    let sep = buffer.indexOf('\n\n')
+    while (sep !== -1) {
+      dispatch(parseTestConnectionBlock(buffer.slice(0, sep)))
+      buffer = buffer.slice(sep + 2)
+      sep = buffer.indexOf('\n\n')
+    }
+    if (done) break
+  }
+  if (buffer.trim() !== '') dispatch(parseTestConnectionBlock(buffer))
+  if (!ended && !handlers.signal?.aborted) throw new Error('SSE: unexpected EOF')
+}
+
 // ============ 对话会话 ============
 
 export async function getChatSessions(): Promise<ChatSessionMeta[]> {
   const { data } = await api.get<ChatSessionMeta[]>('/chat/sessions')
+  return data
+}
+
+/** 搜索会话：标题 + 消息正文，大小写不敏感；空关键词返回空数组 */
+export async function searchChatSessions(
+  query: string,
+  signal?: AbortSignal
+): Promise<ChatSessionSearchHit[]> {
+  const { data } = await api.get<ChatSessionSearchHit[]>('/chat/sessions/search', {
+    params: { q: query },
+    signal,
+  })
   return data
 }
 
@@ -559,9 +681,10 @@ export async function getChangelog(): Promise<ReleaseNotesResponse> {
 // ============ 每日用量统计 ============
 
 export async function getDailyUsage(filter?: UsageLogFilter): Promise<DailySummary[]> {
-  const params: Record<string, number> = {}
+  const params: Record<string, string | number> = {}
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
-  if (filter?.credentialId != null) params.credential_id = filter.credentialId
+  if (filter?.model) params.model = filter.model
+  Object.assign(params, accountFilter(filter?.credentialId))
   const { data } = await api.get<DailySummary[]>('/usage/daily', {
     params: Object.keys(params).length > 0 ? params : undefined,
   })
@@ -574,9 +697,10 @@ export async function getDailyUsageRecords(
   pageSize: number,
   filter?: UsageLogFilter,
 ): Promise<UsageRecordsResponse> {
-  const params: Record<string, number> = { page, page_size: pageSize }
+  const params: Record<string, string | number> = { page, page_size: pageSize }
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
-  if (filter?.credentialId != null) params.credential_id = filter.credentialId
+  if (filter?.model) params.model = filter.model
+  Object.assign(params, accountFilter(filter?.credentialId))
   const { data } = await api.get<UsageRecordsResponse>(
     `/usage/daily/${date}/records`,
     { params }
@@ -594,7 +718,8 @@ export async function getUsageRecordsByRange(
 ): Promise<UsageRecordsResponse> {
   const params: Record<string, string | number> = { from, to, page, page_size: pageSize }
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
-  if (filter?.credentialId != null) params.credential_id = filter.credentialId
+  if (filter?.model) params.model = filter.model
+  Object.assign(params, accountFilter(filter?.credentialId))
   const { data } = await api.get<UsageRecordsResponse>('/usage/records', {
     params,
   })
@@ -613,8 +738,26 @@ export async function getUsageByModel(
     params.to = to
   }
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
-  if (filter?.credentialId != null) params.credential_id = filter.credentialId
+  if (filter?.model) params.model = filter.model
+  Object.assign(params, accountFilter(filter?.credentialId))
   const { data } = await api.get<ModelUsage[]>('/usage/by-model', { params })
+  return data
+}
+
+/** 当前筛选范围内出现过的模型（归一化去重；不携带 model 参数） */
+export async function getUsageModels(
+  from?: string,
+  to?: string,
+  filter?: UsageLogFilter,
+): Promise<string[]> {
+  const params: Record<string, string | number> = {}
+  if (from && to) {
+    params.from = from
+    params.to = to
+  }
+  if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
+  Object.assign(params, accountFilter(filter?.credentialId))
+  const { data } = await api.get<string[]>('/usage/models', { params })
   return data
 }
 
@@ -648,14 +791,12 @@ export async function getThrottleLogs(
 
 // ============ IP 归属地 ============
 
-export async function getGeoBatch(
-  ips: string[]
-): Promise<Record<string, { country: string; regionName: string; city: string } | null>> {
-  const { data } = await api.get<Record<string, { country: string; regionName: string; city: string } | null>>(
+export async function getGeoBatch(ips: string[], signal: AbortSignal) {
+  const { data, headers } = await api.get<Record<string, { country: string; regionName: string; city: string } | null>>(
     '/geo/batch',
-    { params: { ips: ips.join(',') } }
+    { params: { ips: ips.join(',') }, signal }
   )
-  return data
+  return { data, updating: headers['x-geo-updating'] === '1' }
 }
 
 // ============ UI 界面偏好 ============

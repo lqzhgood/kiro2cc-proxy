@@ -35,6 +35,24 @@ const fn p(input: f64, cache_read: f64, output: f64) -> ModelPricing {
     }
 }
 
+/// Codex 标准档参考价，用于管理端展示和用量费用估算。
+pub(crate) fn codex_model_pricing(id: &str) -> Option<ModelPricing> {
+    match id {
+        "gpt-6.3-astra" | "gpt-6.2-astra" => Some(p(8.0, 0.4, 40.0)),
+        "gpt-6.2-sol" => Some(p(2.0, 0.1, 10.0)),
+        "gpt-6-astra" => Some(p(10.0, 1.0, 50.0)),
+        "gpt-6-sol" => Some(p(2.0, 0.2, 10.0)),
+        "gpt-6-luna" => Some(p(0.1, 0.01, 0.5)),
+        "gpt-5.6-sol" | "gpt-5.5" => Some(p(5.0, 0.5, 30.0)),
+        "gpt-5.6-terra" => Some(p(2.0, 0.2, 12.0)),
+        "gpt-5.6-luna" => Some(p(0.2, 0.02, 1.2)),
+        "gpt-5.3-codex-spark" => Some(p(1.25, 0.125, 10.0)),
+        "codex-auto-review" => Some(p(2.5, 0.25, 15.0)),
+        "gpt-reserve" => Some(p(1.0, 0.0, 2.0)), // CodexProxy 默认参考价
+        _ => None,
+    }
+}
+
 /// 返回模型公开定价；`auto` 是本代理的智能路由伪模型，没有对应的上游模型，返回 `None`。
 /// 未收录的模型同样返回 `None`（页面显示「—」），不填充兜底价。
 pub fn model_pricing(model_id: &str) -> Option<ModelPricing> {
@@ -95,8 +113,12 @@ fn rule_pricing(model: &str) -> Option<ModelPricing> {
 ///
 /// 判定顺序：更具体的代际必须先判，否则会被更宽的前缀子串抢先命中
 /// （fable-5.2 → fable-5、opus-5.5 → opus、sonnet-5.5 → sonnet-5、haiku-5.5 → haiku）。
+/// 入口先把 `.` / 空格归一化为 `-`（与 `map_model` 别名口径一致），`Claude Opus 5.6`、
+/// `claude-opus.5.6` 等写法与连字符形式命中同一档。
 /// 未识别的代际返回 `None`，不猜测价格。
 fn claude_family_pricing(model: &str) -> Option<ModelPricing> {
+    let normalized = model.replace(['.', ' '], "-");
+    let model = normalized.as_str();
     // fable/mythos 5.2：$8 / $0.2 / $40（官方独立档）
     if model.contains("fable-5.2")
         || model.contains("fable-5-2")
@@ -118,8 +140,12 @@ fn claude_family_pricing(model: &str) -> Option<ModelPricing> {
         return Some(p(10.0, 1.0, 50.0));
     }
     if model.contains("opus") {
-        // opus 5.5 官方降至 $4 / $0.2 / $20，独立于 4.5+ 的 $5/$25 档
-        if model.contains("opus-5.5") || model.contains("opus-5-5") {
+        // opus 5.5 官方降至 $4 / $0.2 / $20，独立于 4.5+ 的 $5/$25 档；5.6 与 5.5 同价
+        if model.contains("opus-5.5")
+            || model.contains("opus-5-5")
+            || model.contains("opus-5.6")
+            || model.contains("opus-5-6")
+        {
             return Some(p(4.0, 0.2, 20.0));
         }
         // 传统 Opus（3 / 4 / 4.1）为 $15/$75；自 4.5 起降至 $5/$25，更新版本沿用现代档
@@ -137,8 +163,12 @@ fn claude_family_pricing(model: &str) -> Option<ModelPricing> {
         });
     }
     if model.contains("sonnet") {
-        // sonnet 5.5 缓存读取降到 $0.1，其余同 sonnet 5
-        if model.contains("sonnet-5.5") || model.contains("sonnet-5-5") {
+        // sonnet 5.5 缓存读取降到 $0.1，其余同 sonnet 5；5.6 与 5.5 同价
+        if model.contains("sonnet-5.5")
+            || model.contains("sonnet-5-5")
+            || model.contains("sonnet-5.6")
+            || model.contains("sonnet-5-6")
+        {
             return Some(p(2.0, 0.1, 10.0));
         }
         return Some(if model.contains("sonnet-5") {
@@ -188,6 +218,16 @@ mod tests {
     }
 
     #[test]
+    fn codex_prices_do_not_change_kiro_or_guess_unknown_models() {
+        let sol = codex_model_pricing("gpt-5.6-sol").unwrap();
+        assert_eq!((sol.input, sol.cache_read, sol.output), (5.0, 0.5, 30.0));
+        assert_eq!(price("gpt-5.6-sol"), (4.0, 0.4, 20.0));
+        let r = codex_model_pricing("gpt-reserve").unwrap();
+        assert_eq!((r.input, r.cache_read, r.output), (1.0, 0.0, 2.0));
+        assert!(codex_model_pricing("unknown-model").is_none());
+    }
+
+    #[test]
     fn opus_uses_modern_tier_except_legacy_versions() {
         assert_eq!(price("claude-opus-4-6"), (5.0, 0.5, 25.0));
         assert_eq!(price("claude-opus-4.6"), (5.0, 0.5, 25.0));
@@ -203,6 +243,27 @@ mod tests {
     fn opus_5_5_has_its_own_tier() {
         assert_eq!(price("claude-opus-5.5"), (4.0, 0.2, 20.0));
         assert_eq!(price("claude-opus-5-5"), (4.0, 0.2, 20.0));
+    }
+
+    #[test]
+    fn version_5_6_uses_5_5_pricing() {
+        assert_eq!(price("claude-opus-5.6"), (4.0, 0.2, 20.0));
+        assert_eq!(price("claude-opus-5-6"), (4.0, 0.2, 20.0));
+        assert_eq!(price("claude-sonnet-5.6"), (2.0, 0.1, 10.0));
+        assert_eq!(price("claude-sonnet-5-6"), (2.0, 0.1, 10.0));
+    }
+
+    #[test]
+    fn spaced_and_dotted_5_6_aliases_use_5_5_pricing() {
+        assert_eq!(price("Claude Opus 5.6"), (4.0, 0.2, 20.0));
+        assert_eq!(price("claude-opus.5.6"), (4.0, 0.2, 20.0));
+        assert_eq!(price("Claude Sonnet 5.6"), (2.0, 0.1, 10.0));
+        assert_eq!(price("claude-sonnet.5.6"), (2.0, 0.1, 10.0));
+        // 回归：5.5 空格/点号别名同样保持与 5.5 同价，且 5 / 4.x 别名不受影响
+        assert_eq!(price("Claude Opus 5.5"), (4.0, 0.2, 20.0));
+        assert_eq!(price("Claude Sonnet 5.5"), (2.0, 0.1, 10.0));
+        assert_eq!(price("Claude Opus 4.6"), (5.0, 0.5, 25.0));
+        assert_eq!(price("claude-sonnet-4.5"), (3.0, 0.3, 15.0));
     }
 
     #[test]

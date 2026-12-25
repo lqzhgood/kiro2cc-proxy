@@ -17,9 +17,15 @@ use std::time::Duration;
 pub async fn get_models(State(state): State<AppState>) -> impl IntoResponse {
     tracing::info!("Received GET /v1/models request");
 
+    let mut data = fetch_models_dynamic(&state).await;
+    if crate::codex::enabled() && state.codex.as_ref().is_some_and(|c| c.has_accounts()) {
+        // Codex 模型名优先于同名的 Kiro 模型（与请求路由一致）
+        data.retain(|m| !crate::codex::models::is_codex_model(&m.id));
+        data.extend(crate::codex::models::model_entries());
+    }
     Json(ModelsResponse {
         object: "list".to_string(),
-        data: fetch_models_dynamic(&state).await,
+        data,
     })
 }
 
@@ -376,6 +382,43 @@ pub(crate) fn build_model_list() -> Vec<Model> {
             display_name: "Claude Opus 5 (Thinking)".to_string(),
             model_type: "chat".to_string(),
             max_tokens: 128000,
+        },
+        // === 5.6 代际 ===
+        Model {
+            id: "claude-opus-5.6".to_string(),
+            object: "model".to_string(),
+            created: 1798000000,
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Opus 5.6".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 128000,
+        },
+        Model {
+            id: "claude-opus-5.6-thinking".to_string(),
+            object: "model".to_string(),
+            created: 1798000000,
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Opus 5.6 (Thinking)".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 128000,
+        },
+        Model {
+            id: "claude-sonnet-5.6".to_string(),
+            object: "model".to_string(),
+            created: 1798000000,
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Sonnet 5.6".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 64000,
+        },
+        Model {
+            id: "claude-sonnet-5.6-thinking".to_string(),
+            object: "model".to_string(),
+            created: 1798000000,
+            owned_by: "anthropic".to_string(),
+            display_name: "Claude Sonnet 5.6 (Thinking)".to_string(),
+            model_type: "chat".to_string(),
+            max_tokens: 64000,
         },
         // === 5.5 代际 ===
         Model {
@@ -773,6 +816,8 @@ mod alias_tests {
     #[test]
     fn every_alias_maps_to_same_kiro_model() {
         let upstream = [
+            "claude-opus-5.6",
+            "claude-sonnet-5.6",
             "claude-opus-5.5",
             "claude-sonnet-5.5",
             "claude-fable-5.2",

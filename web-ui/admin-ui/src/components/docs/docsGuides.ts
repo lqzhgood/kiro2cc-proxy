@@ -89,8 +89,8 @@ export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
       ),
       paragraphs: [
         c(
-          '模型名含 sonnet / opus / haiku / gpt 等关键词即路由到对应 Kiro 模型；版本号（4.5 / 4.6 / 4.7 / 4.8 / 5）决定具体代际，未明确指定版本时 opus 兜底 4.6。模型名含 thinking 后缀会自动启用扩展思考。',
-          'A model name containing sonnet / opus / haiku / gpt keywords routes to the corresponding Kiro model; the version number (4.5 / 4.6 / 4.7 / 4.8 / 5) picks the generation, with opus falling back to 4.6 when unspecified. A thinking suffix enables extended thinking automatically.',
+          '模型名含 sonnet / opus / haiku / gpt 等关键词即路由到对应 Kiro 模型；版本号（4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5 / 5.6）决定具体代际，未明确指定版本时 opus 兜底 4.6。模型名含 thinking 后缀会自动启用扩展思考。',
+          'A model name containing sonnet / opus / haiku / gpt keywords routes to the corresponding Kiro model; the version number (4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5 / 5.6) picks the generation, with opus falling back to 4.6 when unspecified. A thinking suffix enables extended thinking automatically.',
         ),
         c(
           'max_tokens 按模型代际有约束：下限 1024 对全部 Claude 代际生效，上限按代际分 128K / 64K 档；GPT 系模型跳过 additionalModelRequestFields 构建逻辑。',
@@ -177,6 +177,10 @@ export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
         c(
           '连续 429 时：在账号管理页确认账号余额与启用状态；调整账号优先级让流量优先走健康账号；或降低客户端并发。',
           'On repeated 429s: check account balance and enabled state on the Accounts page; adjust priorities so traffic prefers healthy accounts; or lower client concurrency.',
+        ),
+        c(
+          '管理端登录同样会返回 429：同一来源 IP 连续输错 5 次管理密码会被锁定 10 分钟，/api/admin 响应带 Retry-After（剩余秒数）。这与上游限流桶无关，无需调整账号优先级，等待倒计时结束后重试正确密码即可。',
+          'Admin login can also return 429: 5 consecutive wrong admin passwords from the same source IP lock that IP for 10 minutes, and /api/admin responses carry Retry-After (remaining seconds). This is unrelated to upstream rate-limit buckets — no need to adjust account priorities; wait for the countdown and retry with the correct password.',
         ),
       ],
     },

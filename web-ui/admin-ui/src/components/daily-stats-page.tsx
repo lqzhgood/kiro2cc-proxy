@@ -18,8 +18,8 @@ import { ModelAggPanel } from '@/components/model-agg-panel'
 import { PageHead } from '@/components/page-head'
 import { PANEL, PANEL_FOOT, PANEL_TITLE, Pager, TableScroll } from '@/components/table-kit'
 import { Segmented, Toolbar } from '@/components/toolbar'
-import { UsageLogTable } from '@/components/usage-log-table'
-import { useDailyUsage, useDailyUsageRecords, useUsageRecordsByRange } from '@/hooks/use-credentials'
+import { UsageLogTable, type ModelFilter } from '@/components/usage-log-table'
+import { useDailyUsage, useDailyUsageRecords, useUsageModels, useUsageRecordsByRange } from '@/hooks/use-credentials'
 import { useIpGeo } from '@/hooks/use-ip-geo'
 import { downloadUsageRecordsCsv } from '@/api/credentials'
 import { extractErrorMessage } from '@/lib/utils'
@@ -37,6 +37,8 @@ interface DailyStatsPageProps {
   onApiKeyChange: (id: number | null) => void
   credentialId: number | null
   onCredentialChange: (id: number | null) => void
+  model: string | null
+  onModelChange: (model: string | null) => void
 }
 
 export type RangeKey = 'today' | '7' | '14' | '30' | 'custom'
@@ -47,6 +49,7 @@ const REFRESH_QUERY_ROOTS = [
   'dailyUsageRecords',
   'usageRecordsByRange',
   'usageByModel',
+  'usageModels',
 ] as const
 
 export function DailyStatsPage({
@@ -61,10 +64,12 @@ export function DailyStatsPage({
   onApiKeyChange,
   credentialId,
   onCredentialChange,
+  model,
+  onModelChange,
 }: DailyStatsPageProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
-  const filter: UsageLogFilter = { apiKeyId, credentialId }
+  const filter: UsageLogFilter = { apiKeyId, credentialId, model }
   // 保持无条件挂载：60s 轮询触发重渲染驱动今日视图跨午夜滚动日期（不依赖区间模式被选中）
   const { data: dailyUsage, isLoading, isError } = useDailyUsage(filter)
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -81,6 +86,13 @@ export function DailyStatsPage({
     range === 'custom' && customRange
       ? customRange
       : (fixedRangeObj ?? { from: todayCst, to: todayCst })
+  const { data: usageModels, isError: modelsError } =
+    useUsageModels(displayRange.from, displayRange.to, filter)
+  const modelFilter: ModelFilter = {
+    value: model,
+    options: usageModels ?? [],
+    onChange: onModelChange,
+  }
 
   // 使全部用量查询失效并等待重拉：当前 tab 的明细（dailyUsageRecords /
   // usageRecordsByRange）与汇总数据（dailyUsage）一并刷新，避免刷新按钮与可见内容脱钩。
@@ -181,6 +193,11 @@ export function DailyStatsPage({
       />
 
       <Toolbar className="-mt-1.5 pb-[14px] pt-0 2xl:hidden">{filterControls}</Toolbar>
+      {modelsError && (
+        <p role="alert" className="pb-2 text-[11.5px] text-danger">
+          {t('dailyStats.modelOptionsFailed')}
+        </p>
+      )}
 
       {/* 三态均为明细记录表：今日 / 自定义区间 / 最近 N 天固定区间（与自定义区间呈现一致） */}
       {range === 'today' ? (
@@ -189,6 +206,7 @@ export function DailyStatsPage({
           dailyLoading={isLoading}
           dailyError={isError}
           filter={filter}
+          modelFilter={modelFilter}
         />
       ) : range === 'custom' && customRange ? (
         <CustomRangeRecordsView
@@ -197,6 +215,7 @@ export function DailyStatsPage({
           dailyLoading={isLoading}
           dailyError={isError}
           filter={filter}
+          modelFilter={modelFilter}
         />
       ) : fixedRangeObj ? (
         <CustomRangeRecordsView
@@ -205,6 +224,7 @@ export function DailyStatsPage({
           dailyLoading={isLoading}
           dailyError={isError}
           filter={filter}
+          modelFilter={modelFilter}
         />
       ) : (
         <TodayRecordsView
@@ -212,6 +232,7 @@ export function DailyStatsPage({
           dailyLoading={isLoading}
           dailyError={isError}
           filter={filter}
+          modelFilter={modelFilter}
         />
       )}
 
@@ -236,6 +257,7 @@ interface DailyTotalsProps {
   dailyLoading: boolean
   dailyError: boolean
   filter: UsageLogFilter
+  modelFilter: ModelFilter
 }
 
 /** 今日明细视图的分页大小（与单日明细页一致） */
@@ -251,7 +273,7 @@ const TODAY_PAGE_SIZE = 100
  * - 与 DailyDetailPage 的差异：无独立 PageHead/面包屑（tab 内嵌在本页），
  *   复用其明细表体 UsageLogTable
  */
-function TodayRecordsView({ daily, dailyLoading, dailyError, filter }: DailyTotalsProps) {
+function TodayRecordsView({ daily, dailyLoading, dailyError, filter, modelFilter }: DailyTotalsProps) {
   const { t } = useTranslation()
   const [page, setPage] = useState(1)
   const todayCst = cstDateString(0)
@@ -263,7 +285,7 @@ function TodayRecordsView({ daily, dailyLoading, dailyError, filter }: DailyTota
   )
 
   // 跨 CST 午夜日期滚动或切换过滤条件后重置回第一页，避免停留在已越界的旧页码
-  const queryKey = `${todayCst}|${filter.apiKeyId ?? ''}|${filter.credentialId ?? ''}`
+  const queryKey = `${todayCst}|${filter.apiKeyId ?? ''}|${filter.credentialId ?? ''}|${filter.model ?? ''}`
   const [lastQueryKey, setLastQueryKey] = useState(queryKey)
   if (lastQueryKey !== queryKey) {
     setLastQueryKey(queryKey)
@@ -298,13 +320,13 @@ function TodayRecordsView({ daily, dailyLoading, dailyError, filter }: DailyTota
         <h3 className={PANEL_TITLE}>{t('common.requestLog')}</h3>
         <section className={`${PANEL} flex min-h-0 flex-1 flex-col`}>
           <TableScroll className="relative min-h-0 flex-1 overflow-y-auto">
-            {isError ? (
-              <div className="px-4 py-12 text-center text-[12.5px] text-ink-3">
-                {t('common.loadFailed')}
-              </div>
-            ) : (
-              <UsageLogTable records={records} geoMap={geoMap} isLoading={isLoading} />
-            )}
+            <UsageLogTable
+              records={records}
+              geoMap={geoMap}
+              isLoading={isLoading}
+              isError={isError}
+              modelFilter={modelFilter}
+            />
           </TableScroll>
 
           <div className={PANEL_FOOT}>
@@ -337,12 +359,13 @@ function CustomRangeRecordsView({
   dailyLoading,
   dailyError,
   filter,
+  modelFilter,
 }: { range: CustomRange } & DailyTotalsProps) {
   const { t } = useTranslation()
   const [page, setPage] = useState(1)
 
   // 重新应用新区间或切换过滤条件后重置回第一页，避免残留页码越界（与今日视图跨午夜重置同模式）
-  const rangeKey = `${range.from}~${range.to}|${filter.apiKeyId ?? ''}|${filter.credentialId ?? ''}`
+  const rangeKey = `${range.from}~${range.to}|${filter.apiKeyId ?? ''}|${filter.credentialId ?? ''}|${filter.model ?? ''}`
   const [lastRangeKey, setLastRangeKey] = useState(rangeKey)
   if (lastRangeKey !== rangeKey) {
     setLastRangeKey(rangeKey)
@@ -395,13 +418,13 @@ function CustomRangeRecordsView({
         </div>
         <section className={`${PANEL} flex min-h-0 flex-1 flex-col`}>
           <TableScroll className="relative min-h-0 flex-1 overflow-y-auto">
-            {isError ? (
-              <div className="px-4 py-12 text-center text-[12.5px] text-ink-3">
-                {t('common.loadFailed')}
-              </div>
-            ) : (
-              <UsageLogTable records={records} geoMap={geoMap} isLoading={isLoading} />
-            )}
+            <UsageLogTable
+              records={records}
+              geoMap={geoMap}
+              isLoading={isLoading}
+              isError={isError}
+              modelFilter={modelFilter}
+            />
           </TableScroll>
 
           <div className={PANEL_FOOT}>
