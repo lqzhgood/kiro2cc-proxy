@@ -9,6 +9,7 @@ import { createContext, useContext, useId, type ReactNode } from 'react'
 const BAR_COLS_5 = '1.1fr 1.35fr 1fr 1.25fr 1.1fr'
 const BAR_COLS_3 = '1fr 1.3fr 1fr'
 const BAR_COLS_4 = '1fr 1fr 1fr 1fr'
+const BAR_COLS_6 = 'repeat(6, minmax(250px, 1fr))'
 const BAR_COLS_7 = 'repeat(7, minmax(136px, 1fr))'
 const BAR_COLS_8 = 'repeat(8, minmax(124px, 1fr))'
 
@@ -20,7 +21,7 @@ export function MetricsBar({
   cols = 4,
   children,
 }: {
-  cols?: 3 | 4 | 5 | 7 | 8
+  cols?: 3 | 4 | 5 | 6 | 7 | 8
   children: ReactNode
 }) {
   const template =
@@ -28,16 +29,19 @@ export function MetricsBar({
       ? BAR_COLS_8
       : cols === 7
         ? BAR_COLS_7
-        : cols === 5
-          ? BAR_COLS_5
-          : cols === 3
-            ? BAR_COLS_3
-            : BAR_COLS_4
+        : cols === 6
+          ? BAR_COLS_6
+          : cols === 5
+            ? BAR_COLS_5
+            : cols === 3
+              ? BAR_COLS_3
+              : BAR_COLS_4
   const compact = cols >= 7
+  const scrollable = cols >= 6
   return (
     <CompactContext.Provider value={compact}>
       <section
-        className={`grid shrink-0 ${compact ? 'overflow-x-auto' : 'overflow-hidden'} rounded-[14px] border border-transparent bg-chat-canvas shadow-hair [&>*:last-child_.metric-divider]:hidden`}
+        className={`grid shrink-0 ${scrollable ? 'overflow-x-auto' : 'overflow-hidden'} rounded-[14px] border border-transparent bg-chat-canvas shadow-hair [&>*:last-child_.metric-divider]:hidden`}
         style={{ gridTemplateColumns: template }}
       >
         {children}

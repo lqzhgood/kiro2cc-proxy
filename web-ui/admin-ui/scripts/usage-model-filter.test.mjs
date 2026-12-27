@@ -18,6 +18,9 @@ function loadUsageHooks() {
       getUsageRecordsByRange: (from, to, page, pageSize, filter) => ({ data: { records: [], total: 0, page, pageSize, totalPages: 0 }, filter }),
       getUsageByModel: (from, to, filter) => ({ data: [], filter }),
       getUsageModels: (from, to, filter) => ({ data: [], filter }),
+      getCredentialUsageRecords: (id, page, pageSize, model) => ({ data: { records: [], total: 0, page, pageSize, totalPages: 0 }, model }),
+      getCredentialUsageSummary: (id, model) => ({ data: {}, model }),
+      getCredentialTodaySummary: (id, model) => ({ data: {}, model }),
     },
     '@tanstack/react-query': {
       useQuery: options => {
@@ -41,14 +44,51 @@ test('模型筛选写入日志查询参数与 key，模型列表请求不携带 
   hooks.useUsageByModel('2026-10-02', '2026-10-02', filter)
   hooks.useUsageModels('2026-10-02', '2026-10-02', filter)
 
-  assert.deepEqual(calls[0].queryKey, ['dailyUsage', 1, 7, 'claude-opus-4.6'])
+  assert.deepEqual(calls[0].queryKey, ['dailyUsage', 1, 7, 'claude-opus-4.6', null])
   assert.equal(calls[0].data.filter.model, 'claude-opus-4.6')
-  assert.deepEqual(calls[1].queryKey, ['dailyUsageRecords', '2026-10-02', 1, 100, 1, 7, 'claude-opus-4.6'])
+  assert.deepEqual(calls[1].queryKey, ['dailyUsageRecords', '2026-10-02', 1, 100, 1, 7, 'claude-opus-4.6', null])
   assert.equal(calls[1].data.filter.model, 'claude-opus-4.6')
-  assert.deepEqual(calls[2].queryKey, ['usageRecordsByRange', '2026-10-02', '2026-10-02', 1, 100, 1, 7, 'claude-opus-4.6'])
+  assert.deepEqual(calls[2].queryKey, ['usageRecordsByRange', '2026-10-02', '2026-10-02', 1, 100, 1, 7, 'claude-opus-4.6', null])
   assert.equal(calls[2].data.filter.model, 'claude-opus-4.6')
-  assert.deepEqual(calls[3].queryKey, ['usageByModel', '2026-10-02', '2026-10-02', 1, 7, 'claude-opus-4.6'])
+  assert.deepEqual(calls[3].queryKey, ['usageByModel', '2026-10-02', '2026-10-02', 1, 7, 'claude-opus-4.6', null])
   assert.equal(calls[3].data.filter.model, 'claude-opus-4.6')
-  assert.deepEqual(calls[4].queryKey, ['usageModels', '2026-10-02', '2026-10-02', 1, 7])
-  assert.deepEqual(calls[4].data.filter, { apiKeyId: 1, credentialId: 7 })
+  assert.deepEqual(calls[4].queryKey, ['usageModels', '2026-10-02', '2026-10-02', 1, 7, null])
+  assert.deepEqual(calls[4].data.filter, { apiKeyId: 1, credentialId: 7, source: null })
+})
+
+test('来源筛选写入查询 key 并传递 source 参数', () => {
+  const { hooks, calls } = loadUsageHooks()
+  const filter = { source: 'kiro' }
+
+  hooks.useDailyUsage(filter)
+  hooks.useDailyUsageRecords('2026-10-02', 1, 100, filter)
+  hooks.useUsageByModel('2026-10-02', '2026-10-02', filter)
+  hooks.useUsageModels('2026-10-02', '2026-10-02', filter)
+
+  assert.deepEqual(calls[0].queryKey, ['dailyUsage', null, null, null, 'kiro'])
+  assert.equal(calls[0].data.filter.source, 'kiro')
+  assert.deepEqual(calls[1].queryKey, ['dailyUsageRecords', '2026-10-02', 1, 100, null, null, null, 'kiro'])
+  assert.equal(calls[1].data.filter.source, 'kiro')
+  assert.deepEqual(calls[2].queryKey, ['usageByModel', '2026-10-02', '2026-10-02', null, null, null, 'kiro'])
+  assert.equal(calls[2].data.filter.source, 'kiro')
+  assert.deepEqual(calls[3].queryKey, ['usageModels', '2026-10-02', '2026-10-02', null, null, 'kiro'])
+  assert.equal(calls[3].data.filter.source, 'kiro')
+})
+
+test('账号详情用量查询写入模型筛选参数与 key，未选模型时为 null', () => {
+  const { hooks, calls } = loadUsageHooks()
+
+  hooks.useCredentialUsageRecords(7, 1, 100, 'claude-opus-4.6')
+  hooks.useCredentialUsageSummary(7, true, 'claude-opus-4.6')
+  hooks.useCredentialTodaySummary(7, true, 'claude-opus-4.6')
+  hooks.useCredentialUsageRecords(7, 1, 100, null)
+
+  assert.deepEqual(calls[0].queryKey, ['credentialUsageRecords', 7, 1, 100, 'claude-opus-4.6'])
+  assert.equal(calls[0].data.model, 'claude-opus-4.6')
+  assert.deepEqual(calls[1].queryKey, ['credentialUsageSummary', 7, 'claude-opus-4.6'])
+  assert.equal(calls[1].data.model, 'claude-opus-4.6')
+  assert.deepEqual(calls[2].queryKey, ['credentialTodaySummary', 7, 'claude-opus-4.6'])
+  assert.equal(calls[2].data.model, 'claude-opus-4.6')
+  assert.deepEqual(calls[3].queryKey, ['credentialUsageRecords', 7, 1, 100, null])
+  assert.equal(calls[3].data.model, null)
 })

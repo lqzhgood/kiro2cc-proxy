@@ -131,6 +131,13 @@ export function CodexAccountsPage({
   const outputTokens = accounts.reduce((sum, a) => sum + a.outputTokens, 0)
   const sampled = accounts.filter((a) => !a.disabled).flatMap((a) => usedPercent(a) ?? [])
   const avgUsed = sampled.length > 0 ? sampled.reduce((sum, v) => sum + v, 0) / sampled.length : null
+  const todayUsedSum = accounts
+    .filter((a) => !a.disabled)
+    .reduce((sum, a) => sum + (a.todayPercent7d != null && Number.isFinite(a.todayPercent7d) ? a.todayPercent7d : 0), 0)
+  const hasTodayUsed = accounts.some(
+    (a) => !a.disabled && a.todayPercent7d != null && Number.isFinite(a.todayPercent7d),
+  )
+  const avgTodayUsed = hasTodayUsed && sampled.length > 0 ? todayUsedSum / sampled.length : null
 
   const toggleSelect = (id: number) =>
     setSelected((prev) => {
@@ -239,8 +246,25 @@ export function CodexAccountsPage({
             <MetricBody>
               <MetricValue value={avgUsed === null ? '—' : `${avgUsed.toFixed(1)}%`} />
             </MetricBody>
-            <MetricFoot className="truncate pr-[80px]">
-              {avgUsed === null ? t('codex.metricUsageHint') : t('codex.metricUsageSampled', { count: sampled.length })}
+            <MetricFoot className="pr-[80px]">
+              {avgUsed === null ? (
+                t('codex.metricUsageHint')
+              ) : (
+                <>
+                  <span
+                    className="min-w-0 truncate"
+                    title={t('codex.metricUsageSampled', { count: sampled.length })}
+                  >
+                    {t('codex.metricUsageSampled', { count: sampled.length })}
+                  </span>
+                  <span aria-hidden="true" className="h-[9px] w-[0.5px] shrink-0 bg-hairline-2" />
+                  <span className="shrink-0">
+                    {t('codex.metricTodayUsage', {
+                      value: avgTodayUsed === null ? '—' : `${avgTodayUsed.toFixed(1)}%`,
+                    })}
+                  </span>
+                </>
+              )}
             </MetricFoot>
             {avgUsed !== null && (
               <MetricAside>

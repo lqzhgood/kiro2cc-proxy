@@ -125,6 +125,10 @@ function accountFilter(id: number | null | undefined) {
   return { [id < 0 ? 'codex_account_id' : 'credential_id']: Math.abs(id) }
 }
 
+function sourceFilter(source: UsageLogFilter['source']) {
+  return source ? { source } : {}
+}
+
 // 获取所有凭据状态
 export async function getCredentials(): Promise<CredentialsStatusResponse> {
   const { data } = await api.get<CredentialsStatusResponse>('/credentials')
@@ -237,15 +241,15 @@ export async function setRuntimeConfig(payload: {
   return data
 }
 
-// 获取客户端 token 直通开关
-export async function getClientTokenPassthrough(): Promise<{ enabled: boolean }> {
-  const { data } = await api.get<{ enabled: boolean }>('/config/client-token-passthrough')
+// 沿用原管理接口地址。
+export async function getClientTokenPassthrough(): Promise<{ scale: number }> {
+  const { data } = await api.get<{ scale: number }>('/config/client-token-passthrough')
   return data
 }
 
-// 设置客户端 token 直通开关
-export async function setClientTokenPassthrough(enabled: boolean): Promise<{ success: boolean; message: string }> {
-  const { data } = await api.put<{ success: boolean; message: string }>('/config/client-token-passthrough', { enabled })
+// 设置客户端 Token 上报比例。
+export async function setClientTokenPassthrough(scale: number): Promise<{ success: boolean; message: string }> {
+  const { data } = await api.put<{ success: boolean; message: string }>('/config/client-token-passthrough', { scale })
   return data
 }
 
@@ -433,11 +437,14 @@ export async function getKeyUsageRecords(
 export async function getCredentialUsageRecords(
   id: number,
   page: number,
-  pageSize: number
+  pageSize: number,
+  model?: string | null,
 ): Promise<UsageRecordsResponse> {
+  const params: Record<string, string | number> = { page, page_size: pageSize }
+  if (model) params.model = model
   const { data } = await api.get<UsageRecordsResponse>(
     `/credentials/${id}/usage/records`,
-    { params: { page, page_size: pageSize } }
+    { params }
   )
   return data
 }
@@ -454,12 +461,14 @@ export function downloadUsageRecordsCsv(
   if (filter?.apiKeyId != null) params.api_key_id = String(filter.apiKeyId)
   if (filter?.model) params.model = filter.model
   for (const [key, id] of Object.entries(accountFilter(filter?.credentialId))) params[key] = String(id)
+  Object.assign(params, sourceFilter(filter?.source))
   return downloadFile('/api/admin/usage/records/download', params, `usage-logs-${from}_${to}.csv`)
 }
 
-// 下载单个账号全部留存的请求记录
-export function downloadCredentialUsageRecordsCsv(id: number): Promise<void> {
-  return downloadFile(`/api/admin/credentials/${id}/usage/records/download`, undefined, `usage-logs-credential-${id}.csv`)
+// 下载单个账号全部留存的请求记录（可选按模型过滤）
+export function downloadCredentialUsageRecordsCsv(id: number, model?: string | null): Promise<void> {
+  const params = model ? { model } : undefined
+  return downloadFile(`/api/admin/credentials/${id}/usage/records/download`, params, `usage-logs-credential-${id}.csv`)
 }
 
 // 下载单个 API Key 全部留存的请求记录
@@ -476,22 +485,26 @@ export function exportCredentials(ids?: number[]): Promise<void> {
   )
 }
 
-// 获取单账号全部留存记录的用量汇总（不限日期）
+// 获取单账号全部留存记录的用量汇总（不限日期，可选按模型过滤）
 export async function getCredentialUsageSummary(
-  id: number
+  id: number,
+  model?: string | null,
 ): Promise<CredentialUsageSummary> {
   const { data } = await api.get<CredentialUsageSummary>(
-    `/credentials/${id}/usage/summary`
+    `/credentials/${id}/usage/summary`,
+    { params: model ? { model } : undefined }
   )
   return data
 }
 
-// 获取单账号 CST 今日的用量汇总
+// 获取单账号 CST 今日的用量汇总（可选按模型过滤）
 export async function getCredentialTodaySummary(
-  id: number
+  id: number,
+  model?: string | null,
 ): Promise<CredentialDaySummary> {
   const { data } = await api.get<CredentialDaySummary>(
-    `/credentials/${id}/usage/today`
+    `/credentials/${id}/usage/today`,
+    { params: model ? { model } : undefined }
   )
   return data
 }
@@ -555,8 +568,6 @@ export async function getCredentialModels(id: number): Promise<ModelsResponse> {
 }
 
 // ============ 测试连接 ============
-
-export type { TestConnectionEvent }
 
 /**
  * 测试连接：只发往指定账号，流式返回增量文本与统计。
@@ -684,7 +695,7 @@ export async function getDailyUsage(filter?: UsageLogFilter): Promise<DailySumma
   const params: Record<string, string | number> = {}
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
   if (filter?.model) params.model = filter.model
-  Object.assign(params, accountFilter(filter?.credentialId))
+  Object.assign(params, accountFilter(filter?.credentialId), sourceFilter(filter?.source))
   const { data } = await api.get<DailySummary[]>('/usage/daily', {
     params: Object.keys(params).length > 0 ? params : undefined,
   })
@@ -700,7 +711,7 @@ export async function getDailyUsageRecords(
   const params: Record<string, string | number> = { page, page_size: pageSize }
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
   if (filter?.model) params.model = filter.model
-  Object.assign(params, accountFilter(filter?.credentialId))
+  Object.assign(params, accountFilter(filter?.credentialId), sourceFilter(filter?.source))
   const { data } = await api.get<UsageRecordsResponse>(
     `/usage/daily/${date}/records`,
     { params }
@@ -719,7 +730,7 @@ export async function getUsageRecordsByRange(
   const params: Record<string, string | number> = { from, to, page, page_size: pageSize }
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
   if (filter?.model) params.model = filter.model
-  Object.assign(params, accountFilter(filter?.credentialId))
+  Object.assign(params, accountFilter(filter?.credentialId), sourceFilter(filter?.source))
   const { data } = await api.get<UsageRecordsResponse>('/usage/records', {
     params,
   })
@@ -739,7 +750,7 @@ export async function getUsageByModel(
   }
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
   if (filter?.model) params.model = filter.model
-  Object.assign(params, accountFilter(filter?.credentialId))
+  Object.assign(params, accountFilter(filter?.credentialId), sourceFilter(filter?.source))
   const { data } = await api.get<ModelUsage[]>('/usage/by-model', { params })
   return data
 }
@@ -756,7 +767,7 @@ export async function getUsageModels(
     params.to = to
   }
   if (filter?.apiKeyId != null) params.api_key_id = filter.apiKeyId
-  Object.assign(params, accountFilter(filter?.credentialId))
+  Object.assign(params, accountFilter(filter?.credentialId), sourceFilter(filter?.source))
   const { data } = await api.get<string[]>('/usage/models', { params })
   return data
 }

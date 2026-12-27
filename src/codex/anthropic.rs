@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! Anthropic Messages ⇄ Codex Responses 翻译：请求转换、流式事件翻译器、非流式响应构建。
 
+use std::collections::HashSet;
+
+use axum::http::HeaderMap;
 use serde_json::{Value, json};
 
 use crate::anthropic::stream::{
@@ -261,7 +264,7 @@ fn convert_tool_choice(choice: &Value, tools: &[Value]) -> Option<Value> {
 }
 
 /// Anthropic Messages 请求 → Codex Responses 请求
-pub fn convert_request(req: &Value) -> Result<Converted, String> {
+pub fn convert_request(req: &Value, headers: &HeaderMap) -> Result<Converted, String> {
     let model = req["model"]
         .as_str()
         .filter(|m| !m.is_empty())
@@ -334,6 +337,21 @@ pub fn convert_request(req: &Value) -> Result<Converted, String> {
     });
     let tools = req["tools"].as_array().cloned().unwrap_or_default();
     let converted_tools = convert_tools(&tools);
+    if converted_tools.iter().any(|t| t["type"] == "web_search") {
+        body["include"] = json!(["web_search_call.action.sources"]);
+        // 只强制 Claude Code 的独立搜索子请求，普通对话仍由模型选择。
+        if tools.len() == 1
+            && req["tool_choice"].is_null()
+            && req["messages"].as_array().is_some_and(|m| m.len() == 1)
+            && first_user_text
+                .strip_prefix("Perform a web search for the query: ")
+                .is_some_and(|q| !q.trim().is_empty())
+            && crate::anthropic::stream::is_claude_code_client(headers)
+            && !crate::anthropic::wants_model_driven_search(headers)
+        {
+            body["tool_choice"] = json!("required");
+        }
+    }
     if !converted_tools.is_empty() {
         body["tools"] = json!(converted_tools);
         if let Some(choice) = convert_tool_choice(&req["tool_choice"], &tools) {
@@ -369,12 +387,92 @@ fn stop_reason(response: &Value, has_tool_use: bool) -> &'static str {
 }
 
 /// Responses 的 input_tokens 含缓存命中，Anthropic 的不含；这里扣掉缓存部分
-fn anthropic_usage(usage: TokenUsage) -> Value {
-    json!({
+fn anthropic_usage(usage: TokenUsage, searches: usize) -> Value {
+    let mut value = json!({
         "input_tokens": usage.input.saturating_sub(usage.cached),
         "output_tokens": usage.output,
         "cache_read_input_tokens": usage.cached,
-    })
+    });
+    if searches > 0 {
+        value["server_tool_use"] = json!({"web_search_requests": searches});
+    }
+    value
+}
+
+fn search_blocks(
+    item: &Value,
+    seen: &mut HashSet<String>,
+    include_api_sources: bool,
+) -> Option<[Value; 2]> {
+    let action = &item["action"];
+    if item["type"] != "web_search_call"
+        || item["status"] != "completed"
+        || action["type"] != "search"
+    {
+        return None;
+    }
+    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+    if !seen.insert(id.to_owned()) {
+        return None;
+    }
+    let id = format!("srvtoolu_{id}");
+    let query = action["query"]
+        .as_str()
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            action["queries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    let mut urls = HashSet::new();
+    let mut content = Vec::new();
+    for source in [&item["results"], &action["sources"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+    {
+        let Some(url) = source["url"].as_str() else {
+            continue;
+        };
+        if !(url.starts_with("https://") || url.starts_with("http://")) || !urls.insert(url) {
+            continue;
+        }
+        content.push(json!({
+            "type": "web_search_result", "url": url,
+            "title": source["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(url),
+            "encrypted_content": "", "page_age": null
+        }));
+    }
+    let mut result = json!({"type":"web_search_tool_result","tool_use_id":id,"content":content});
+    if include_api_sources {
+        let names = api_sources(action);
+        if !names.is_empty() {
+            result["api_sources"] = json!(names);
+        }
+    }
+    Some([
+        json!({"type":"server_tool_use","id":id,"name":"web_search","input":{"query":query}}),
+        result,
+    ])
+}
+
+// 天气等 API 来源没有网页地址，单独返回，不伪造网页结果。
+fn api_sources(action: &Value) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    action["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["type"] == "api")
+        .filter_map(|s| s["name"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && seen.insert(*name))
+        .collect()
 }
 
 fn message_id() -> String {
@@ -392,11 +490,17 @@ fn summary_text(item: &Value) -> String {
 }
 
 /// 非流式：终态 response → Anthropic message
-pub fn build_message(response: &Value, model: &str) -> Value {
+pub fn build_message(response: &Value, model: &str, include_api_sources: bool) -> Value {
     let mut content = Vec::new();
+    let mut searches = HashSet::new();
     let mut has_tool_use = false;
     for item in response["output"].as_array().into_iter().flatten() {
         match item["type"].as_str() {
+            Some("web_search_call") => {
+                if let Some(blocks) = search_blocks(item, &mut searches, include_api_sources) {
+                    content.extend(blocks);
+                }
+            }
             Some("reasoning") => {
                 let thinking = summary_text(item);
                 let signature = item["encrypted_content"].as_str().unwrap_or_default();
@@ -444,7 +548,7 @@ pub fn build_message(response: &Value, model: &str) -> Value {
         "content": content,
         "stop_reason": stop_reason(response, has_tool_use),
         "stop_sequence": null,
-        "usage": anthropic_usage(TokenUsage::from_response_usage(&response["usage"])),
+        "usage": anthropic_usage(TokenUsage::from_response_usage(&response["usage"]), searches.len()),
     })
 }
 
@@ -453,6 +557,7 @@ enum Block {
     Text,
     Thinking,
     ToolUse,
+    Search,
 }
 
 /// 流式：Responses 事件 → Anthropic SSE
@@ -462,6 +567,8 @@ pub struct AnthropicStream {
     next_index: usize,
     open: Option<Block>,
     tool_args: String,
+    searches: HashSet<String>,
+    include_api_sources: bool,
     has_tool_use: bool,
     usage: TokenUsage,
     terminated: bool,
@@ -476,6 +583,8 @@ impl AnthropicStream {
             next_index: 0,
             open: None,
             tool_args: String::new(),
+            searches: HashSet::new(),
+            include_api_sources: false,
             has_tool_use: false,
             usage: TokenUsage::default(),
             terminated: false,
@@ -487,6 +596,11 @@ impl AnthropicStream {
     pub fn with_thinking_text(mut self, style: Option<ThinkingTextStyle>, collapse: bool) -> Self {
         self.thinking_text =
             style.map(|style| ThinkingTextRewriter::with_style(style).with_collapse(collapse));
+        self
+    }
+
+    pub(super) fn with_api_sources(mut self, enabled: bool) -> Self {
+        self.include_api_sources = enabled;
         self
     }
 
@@ -544,7 +658,7 @@ impl AnthropicStream {
         let block = match kind {
             Block::Text => json!({"type": "text", "text": ""}),
             Block::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
-            Block::ToolUse => unreachable!("tool_use 块只由 output_item.added 打开"),
+            Block::ToolUse | Block::Search => unreachable!("工具块由对应输出项显式打开"),
         };
         self.open_block(kind, block, out);
     }
@@ -554,6 +668,22 @@ impl AnthropicStream {
             "content_block_delta",
             json!({"type": "content_block_delta", "index": self.next_index - 1, "delta": delta}),
         ));
+    }
+
+    fn emit_search(&mut self, item: &Value, out: &mut Vec<SseEvent>) {
+        let Some([mut call, result]) =
+            search_blocks(item, &mut self.searches, self.include_api_sources)
+        else {
+            return;
+        };
+        let input = std::mem::replace(&mut call["input"], json!({}));
+        self.open_block(Block::Search, call, out);
+        self.delta(
+            json!({"type":"input_json_delta","partial_json":input.to_string()}),
+            out,
+        );
+        self.open_block(Block::Search, result, out);
+        self.close(out);
     }
 
     fn error_event(message: &str) -> SseEvent {
@@ -625,6 +755,7 @@ impl AnthropicStream {
             "response.output_item.done" => {
                 let item = &event["item"];
                 match (item["type"].as_str(), self.open) {
+                    (Some("web_search_call"), _) => self.emit_search(item, &mut out),
                     (Some("function_call"), Some(Block::ToolUse)) => {
                         // 补发流里漏掉的参数尾巴
                         if let Some(rest) = item["arguments"]
@@ -658,6 +789,9 @@ impl AnthropicStream {
                 self.ensure_started(&mut out);
                 self.close(&mut out);
                 let response = &event["response"];
+                for item in response["output"].as_array().into_iter().flatten() {
+                    self.emit_search(item, &mut out);
+                }
                 self.usage = TokenUsage::from_response_usage(&response["usage"]);
                 let mut message_delta = json!({
                     "type": "message_delta",
@@ -665,7 +799,7 @@ impl AnthropicStream {
                         "stop_reason": stop_reason(response, self.has_tool_use),
                         "stop_sequence": null,
                     },
-                    "usage": anthropic_usage(self.usage),
+                    "usage": anthropic_usage(self.usage, self.searches.len()),
                 });
                 if kind == "response.incomplete"
                     && response["incomplete_details"]["reason"] != "max_output_tokens"
@@ -735,6 +869,161 @@ impl Translator for AnthropicStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn convert_request(req: &Value) -> Result<Converted, String> {
+        super::convert_request(req, &HeaderMap::new())
+    }
+
+    #[test]
+    fn web_search_requires_only_standalone_cli_requests() {
+        let mut req = json!({
+            "model":"gpt-6.3-astra",
+            "tools":[{"type":"web_search_20250305","name":"web_search"}],
+            "messages":[{"role":"user","content":"Perform a web search for the query: 北京天气"}]
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "claude-cli/2.1.345".parse().unwrap());
+        let body = |req: &Value, h: &HeaderMap| {
+            let mut body = super::convert_request(req, h).unwrap().body;
+            crate::codex::upstream::prepare_body(&mut body, "session");
+            body
+        };
+        let sent = body(&req, &headers);
+        assert_eq!(sent["tool_choice"], "required");
+        assert!(
+            sent["include"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("web_search_call.action.sources"))
+        );
+        assert!(body(&req, &HeaderMap::new())["tool_choice"].is_null());
+        headers.insert("x-web-search-mode", "model".parse().unwrap());
+        assert!(body(&req, &headers)["tool_choice"].is_null());
+        headers.remove("x-web-search-mode");
+        let mut multi_tool = req.clone();
+        multi_tool["tools"].as_array_mut().unwrap().push(json!({
+            "name":"read","input_schema":{"type":"object"}
+        }));
+        assert!(body(&multi_tool, &headers)["tool_choice"].is_null());
+        let mut multi_turn = req.clone();
+        multi_turn["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"晴"}),
+            json!({"role":"user","content":"明天呢？"}),
+        ]);
+        assert!(body(&multi_turn, &headers)["tool_choice"].is_null());
+        req["tool_choice"] = json!({"type":"auto"});
+        assert_eq!(body(&req, &headers)["tool_choice"], "auto");
+        req["tool_choice"] = json!({"type":"none"});
+        assert_eq!(body(&req, &headers)["tool_choice"], "none");
+        req["tool_choice"] = Value::Null;
+        req["messages"][0]["content"] = json!("你好");
+        assert!(body(&req, &headers)["tool_choice"].is_null());
+    }
+
+    #[test]
+    fn web_search_stream_pairs_results_once_and_preserves_answer() {
+        let search = json!({
+            "type":"web_search_call","id":"ws_1","status":"completed",
+            "action":{"type":"search","queries":["北京天气"],
+                      "sources":[{"type":"url","url":"https://example.org/"}]}
+        });
+        let events = run(&[
+            json!({"type":"response.output_item.done","item":search}),
+            json!({"type":"response.output_text.delta","delta":"晴"}),
+            json!({"type":"response.completed","response":{"output":[search],"usage":{}}}),
+        ]);
+        let blocks: Vec<_> = events
+            .iter()
+            .filter(|(t, _)| t == "content_block_start")
+            .map(|(_, v)| &v["content_block"])
+            .collect();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["type"], "server_tool_use");
+        assert_eq!(blocks[0]["name"], "web_search");
+        assert_eq!(blocks[1]["type"], "web_search_tool_result");
+        assert_eq!(blocks[1]["tool_use_id"], blocks[0]["id"]);
+        assert_eq!(blocks[1]["content"][0]["url"], "https://example.org/");
+        assert_eq!(blocks[2]["type"], "text");
+        let deltas: Vec<_> = events
+            .iter()
+            .filter(|(t, _)| t == "content_block_delta")
+            .map(|(_, v)| &v["delta"])
+            .collect();
+        assert_eq!(deltas[0]["partial_json"], r#"{"query":"北京天气"}"#);
+        assert_eq!(deltas[1]["text"], "晴");
+        let last = &events[events.len() - 2].1;
+        assert_eq!(last["usage"]["server_tool_use"]["web_search_requests"], 1);
+        assert_eq!(last["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn web_search_api_sources_are_opt_in_and_separate_from_links() {
+        let mut event = json!({
+            "type":"response.output_item.done",
+            "item":{"type":"web_search_call","id":"ws_1","status":"completed",
+                "action":{"type":"search","query":"weather: China, Beijing, Beijing",
+                    "sources":[{"type":"api","name":"oai-weather"}]}}
+        });
+        let result = |event: &Value, enabled| {
+            let streamed = AnthropicStream::new("gpt-6-sol")
+                .with_api_sources(enabled)
+                .translate(event)
+                .into_iter()
+                .find(|e| e.data["content_block"]["type"] == "web_search_tool_result")
+                .unwrap()
+                .data["content_block"]
+                .clone();
+            let response = json!({"output":[event["item"]]});
+            let message = build_message(&response, "gpt-6-sol", enabled);
+            assert_eq!(message["content"][1], streamed);
+            streamed
+        };
+        assert!(result(&event, false).get("api_sources").is_none());
+        let weather = result(&event, true);
+        assert_eq!(weather["content"], json!([]));
+        assert_eq!(weather["api_sources"], json!(["oai-weather"]));
+        event["item"]["action"]["sources"] = json!([
+            {"type":"api","name":"oai-weather"},
+            {"type":"api","name":" oai-weather "},
+            {"type":"api","name":" "},
+            {"type":"url","url":"https://example.org/"}
+        ]);
+        let mixed = result(&event, true);
+        assert_eq!(mixed["api_sources"], json!(["oai-weather"]));
+        assert_eq!(mixed["content"][0]["url"], "https://example.org/");
+        event["item"]["action"]["sources"] = json!([]);
+        assert!(result(&event, true).get("api_sources").is_none());
+    }
+
+    #[test]
+    fn web_search_counts_only_completed_searches_even_with_no_sources() {
+        let response = json!({"output":[
+            {"type":"web_search_call","id":"ws_1","status":"completed",
+             "action":{"type":"search","query":"天气"}},
+            {"type":"web_search_call","id":"ws_2","status":"completed",
+             "action":{"type":"open_page","url":"https://example.org/"}},
+            {"type":"web_search_call","id":"ws_3","status":"failed","action":{"type":"search"}},
+            {"type":"web_search_call","id":"ws_4","status":"completed",
+             "action":{"type":"search","query":"气温","sources":[{"type":"url","url":"https://example.org/"}]},
+             "results":[{"type":"text_result","url":"https://example.org/","title":"预报"}]}
+        ]});
+        let msg = build_message(&response, "m", false);
+        assert_eq!(msg["content"].as_array().unwrap().len(), 4);
+        assert_eq!(msg["content"][0]["input"]["query"], "天气");
+        assert_eq!(msg["content"][1]["content"], json!([]));
+        assert_eq!(msg["content"][3]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(msg["content"][3]["content"][0]["title"], "预报");
+        assert_eq!(msg["usage"]["server_tool_use"]["web_search_requests"], 2);
+        assert_eq!(msg["stop_reason"], "end_turn");
+        let events = run(&[json!({"type":"response.completed","response":response})]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, v)| v["content_block"]["type"] == "web_search_tool_result")
+                .count(),
+            2
+        );
+    }
 
     fn run(events: &[Value]) -> Vec<(String, Value)> {
         let mut stream = AnthropicStream::new("gpt-5.5");
@@ -979,7 +1268,7 @@ mod tests {
             ],
             "usage": {"input_tokens": 10, "output_tokens": 3}
         });
-        let message = build_message(&response, "gpt-5.5");
+        let message = build_message(&response, "gpt-5.5", false);
         assert_eq!(
             message["content"][0],
             json!({"type": "thinking", "thinking": "ab", "signature": "sig"})
@@ -993,6 +1282,9 @@ mod tests {
         assert_eq!(message["model"], "gpt-5.5");
 
         let truncated = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []});
-        assert_eq!(build_message(&truncated, "m")["stop_reason"], "max_tokens");
+        assert_eq!(
+            build_message(&truncated, "m", false)["stop_reason"],
+            "max_tokens"
+        );
     }
 }

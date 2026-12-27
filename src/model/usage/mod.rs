@@ -493,28 +493,50 @@ impl UsageRecordStore {
         }
     }
 
-    /// O(page_size) 按账号 ID 分页查询（单调快路径仅克隆当前页）
-    pub(crate) fn paginate_by_credential(
+    /// 无模型过滤：O(start + page_size)，直接按存活计数取页；
+    /// 有模型过滤：O(n) 收集匹配引用后仅克隆当前页
+    pub(crate) fn paginate_by_credential_filtered(
         &self,
         credential_id: u64,
         page: usize,
         page_size: usize,
+        filter: &UsageFilter,
     ) -> (usize, usize, Vec<UsageRecord>) {
         let Some(indices) = self.cred_indices.get(&credential_id) else {
             return (0, 1, Vec::new());
         };
-        let total = self.cred_live.get(&credential_id).copied().unwrap_or(0);
-        if total == 0 {
+        if indices.is_empty() {
             return (0, 1, Vec::new());
         }
-        let total_pages = total.div_ceil(page_size);
-        let p = page.max(1).min(total_pages);
-        let start = (p - 1) * page_size;
-
         if self.monotonic_time {
-            let recs = self
+            if filter.model.is_none() {
+                let total = self.cred_live.get(&credential_id).copied().unwrap_or(0);
+                if total == 0 {
+                    return (0, 1, Vec::new());
+                }
+                let total_pages = total.div_ceil(page_size);
+                let p = page.max(1).min(total_pages);
+                let recs = self
+                    .bucket_newest_first(indices)
+                    .skip((p - 1) * page_size)
+                    .take(page_size)
+                    .cloned()
+                    .collect();
+                return (total, p, recs);
+            }
+            let matched: Vec<&UsageRecord> = self
                 .bucket_newest_first(indices)
-                .skip(start)
+                .filter(|r| filter.matches_model(&r.model))
+                .collect();
+            let total = matched.len();
+            if total == 0 {
+                return (0, 1, Vec::new());
+            }
+            let total_pages = total.div_ceil(page_size);
+            let p = page.max(1).min(total_pages);
+            let recs = matched
+                .into_iter()
+                .skip((p - 1) * page_size)
                 .take(page_size)
                 .cloned()
                 .collect();
@@ -522,9 +544,18 @@ impl UsageRecordStore {
         } else {
             let mut pairs: Vec<(usize, DateTime<Utc>)> = indices
                 .iter()
-                .filter_map(|&idx| self.get(idx).map(|r| (idx, r.created_at)))
+                .filter_map(|&idx| self.get(idx).map(|r| (idx, r)))
+                .filter(|(_, r)| filter.matches_model(&r.model))
+                .map(|(idx, r)| (idx, r.created_at))
                 .collect();
+            let total = pairs.len();
+            if total == 0 {
+                return (0, 1, Vec::new());
+            }
             pairs.sort_unstable_by_key(|&(idx, ts)| (std::cmp::Reverse(ts), idx));
+            let total_pages = total.div_ceil(page_size);
+            let p = page.max(1).min(total_pages);
+            let start = (p - 1) * page_size;
             let recs = pairs
                 .into_iter()
                 .skip(start)
@@ -545,10 +576,16 @@ impl UsageRecordStore {
     pub(crate) fn collect_by_credential_newest_first(
         &self,
         credential_id: u64,
+        filter: &UsageFilter,
     ) -> Vec<UsageRecord> {
         self.cred_indices
             .get(&credential_id)
-            .map(|indices| self.bucket_newest_first(indices).cloned().collect())
+            .map(|indices| {
+                self.bucket_newest_first(indices)
+                    .filter(|r| filter.matches_model(&r.model))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -888,8 +925,8 @@ mod pricing;
 mod tests;
 
 pub(crate) use aggregate::canonical_model_name;
-pub use daily::UsageFilter;
 pub(crate) use daily::is_valid_model_filter;
+pub use daily::{UsageFilter, UsageSource};
 pub use pagination::{UsageRecordItem, UsageRecordPricing};
 // admin 层按名引用 CredentialUsageStats（fill_api_key_metadata 辅助函数参数类型）
 pub use credential_stats::CredentialUsageStats;

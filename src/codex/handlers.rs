@@ -352,7 +352,7 @@ pub async fn messages(caller: Caller, headers: &HeaderMap, body: &[u8]) -> Respo
             req["model"].as_str().unwrap_or_default(),
         );
     }
-    let converted = match anthropic::convert_request(&req) {
+    let converted = match anthropic::convert_request(&req, headers) {
         Ok(c) => c,
         Err(message) => return bad_request(dialect, message),
     };
@@ -370,6 +370,7 @@ pub async fn messages(caller: Caller, headers: &HeaderMap, body: &[u8]) -> Respo
         .then(|| crate::anthropic::stream::thinking_text_style(headers))
         .flatten();
     let collapse = crate::anthropic::stream::thinking_collapse_enabled();
+    let include_api_sources = crate::anthropic::wants_model_driven_search(headers);
     execute(
         caller,
         Job {
@@ -379,8 +380,10 @@ pub async fn messages(caller: Caller, headers: &HeaderMap, body: &[u8]) -> Respo
             session,
             stream: converted.stream,
         },
-        anthropic::AnthropicStream::new(&model).with_thinking_text(thinking_text, collapse),
-        move |response| anthropic::build_message(response, &model),
+        anthropic::AnthropicStream::new(&model)
+            .with_thinking_text(thinking_text, collapse)
+            .with_api_sources(include_api_sources),
+        move |response| anthropic::build_message(response, &model, include_api_sources),
     )
     .await
 }

@@ -257,12 +257,14 @@ fn apply_window(usage: &mut CodexUsage, obs: WindowObservation, now: DateTime<Ut
     let Some(reset_at) = reset_at else {
         return false;
     };
-    let (percent, reset) = match window {
-        Window::FiveHour => (&mut usage.percent_5h, &mut usage.reset_5h_at),
-        Window::Weekly => (&mut usage.percent_7d, &mut usage.reset_7d_at),
-    };
-    *percent = Some(obs.used_percent);
-    *reset = Some(reset_at);
+    if window == Window::Weekly {
+        usage.note_weekly_snapshot(obs.used_percent, now);
+        usage.percent_7d = Some(obs.used_percent);
+        usage.reset_7d_at = Some(reset_at);
+    } else {
+        usage.percent_5h = Some(obs.used_percent);
+        usage.reset_5h_at = Some(reset_at);
+    }
     usage.updated_at = Some(now);
     true
 }
@@ -605,6 +607,8 @@ mod tests {
         assert!(apply_usage_headers(&mut usage, &map));
         assert_eq!(usage.percent_5h, Some(42.5));
         assert_eq!(usage.percent_7d, Some(10.0));
+        assert_eq!(usage.daily_percent_7d.len(), 1);
+        assert_eq!(usage.daily_percent_7d.values().next(), Some(&10.0));
         let reset = usage.reset_5h_at.unwrap() - Utc::now();
         assert!((590..=610).contains(&reset.num_seconds()));
         assert!(!apply_usage_headers(
@@ -628,6 +632,8 @@ mod tests {
             (usage.percent_5h, usage.percent_7d),
             (Some(30.0), Some(55.0))
         );
+        assert_eq!(usage.daily_percent_7d.len(), 1);
+        assert_eq!(usage.daily_percent_7d.values().next(), Some(&55.0));
     }
 
     #[test]

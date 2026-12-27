@@ -2090,6 +2090,7 @@ fn test_usage_filter_matching_semantics() {
         api_key_id: Some(1),
         credential_id: Some(7),
         codex: None,
+        source: None,
         model: None,
     };
     assert!(both.matches_record(&rec(1, Some(7))));
@@ -2104,6 +2105,7 @@ fn test_usage_filter_matching_semantics() {
         api_key_id: Some(1),
         credential_id: None,
         codex: None,
+        source: None,
         model: None,
     };
     assert!(key_only.matches_record(&rec(1, None)));
@@ -2116,6 +2118,7 @@ fn test_usage_filter_matching_semantics() {
         api_key_id: None,
         credential_id: Some(7),
         codex: None,
+        source: None,
         model: None,
     };
     assert!(acct_only.matches_record(&rec(9, Some(7))));
@@ -2145,6 +2148,134 @@ fn test_usage_filter_matching_semantics() {
         ..Default::default()
     };
     assert!(!other_model.matches_record(&rec(9, None)));
+
+    // 来源过滤：Kiro 只放行无 codex 字段的记录，Codex 只放行带 codex 字段的记录
+    let codex_rec: crate::model::usage::UsageRecord = serde_json::from_value(serde_json::json!({
+        "apiKeyId": 9,
+        "model": "gpt-6.3-astra",
+        "inputTokens": 100,
+        "outputTokens": 10,
+        "estimatedCost": 0.0,
+        "cacheCreation5mInputTokens": 0,
+        "cacheCreation1hInputTokens": 0,
+        "createdAt": "2026-10-02T00:00:00Z",
+        "codex": { "account": { "id": 1, "createdAt": "2026-10-01T00:00:00Z" }, "retried": false }
+    }))
+    .unwrap();
+    let codex_key = DailyKey {
+        api_key_id: 9,
+        date: "2026-10-02".to_string(),
+        credential_id: None,
+        codex: codex_rec.codex.map(|c| c.account),
+        model: "gpt-6.3-astra".to_string(),
+    };
+    use crate::model::usage::UsageSource;
+    let kiro_only = UsageFilter {
+        source: Some(UsageSource::Kiro),
+        ..Default::default()
+    };
+    assert!(kiro_only.matches_record(&rec(9, Some(7))));
+    assert!(kiro_only.matches_daily_key(&key(9, Some(7))));
+    assert!(!kiro_only.matches_record(&codex_rec));
+    assert!(!kiro_only.matches_daily_key(&codex_key));
+
+    let codex_only = UsageFilter {
+        source: Some(UsageSource::Codex),
+        ..Default::default()
+    };
+    assert!(codex_only.matches_record(&codex_rec));
+    assert!(codex_only.matches_daily_key(&codex_key));
+    assert!(!codex_only.matches_record(&rec(9, Some(7))));
+    assert!(!codex_only.matches_daily_key(&key(9, Some(7))));
+}
+
+#[tokio::test]
+async fn test_usage_source_filter_separates_kiro_and_codex_summaries() {
+    use crate::model::usage::{
+        CodexIdentity, CodexRequest, RecordOptions, UsageFilter, UsageSource,
+    };
+    let path = temp_usage_path("source_filter");
+    let tracker = UsageTracker::load(&path).unwrap();
+    tracker.record(
+        1,
+        "claude-opus-4.6".to_string(),
+        1000,
+        100,
+        RecordOptions {
+            credential_id: Some(7),
+            credits_used: Some(2.0),
+            ..Default::default()
+        },
+    );
+    tracker.record(
+        1,
+        "gpt-6.3-astra".to_string(),
+        2000,
+        200,
+        RecordOptions {
+            codex: Some(CodexRequest {
+                account: CodexIdentity {
+                    id: 1,
+                    created_at: chrono::Utc::now(),
+                },
+                retried: false,
+            }),
+            ..Default::default()
+        },
+    );
+
+    let all = tracker.get_daily_summaries_filtered(UsageFilter::default());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].total_requests, 2);
+    assert_eq!(all[0].total_input_tokens, 3000);
+
+    let kiro = tracker.get_daily_summaries_filtered(UsageFilter {
+        source: Some(UsageSource::Kiro),
+        ..Default::default()
+    });
+    assert_eq!(kiro[0].total_requests, 1);
+    assert_eq!(kiro[0].total_input_tokens, 1000);
+    assert_eq!(kiro[0].total_output_tokens, 100);
+
+    let codex = tracker.get_daily_summaries_filtered(UsageFilter {
+        source: Some(UsageSource::Codex),
+        ..Default::default()
+    });
+    assert_eq!(codex[0].total_requests, 1);
+    assert_eq!(codex[0].total_input_tokens, 2000);
+    assert_eq!(codex[0].total_output_tokens, 200);
+
+    let date = all[0].date.clone();
+    let labels = HashMap::new();
+    let kiro_page = tracker.get_records_paged_by_date_filtered(
+        &date,
+        1,
+        10,
+        &labels,
+        UsageFilter {
+            source: Some(UsageSource::Kiro),
+            ..Default::default()
+        },
+    );
+    assert_eq!(kiro_page.total, 1);
+    assert_eq!(kiro_page.records[0].credential_id, Some(7));
+
+    let csv = tracker.export_records_csv(
+        crate::model::usage::ExportScope::DateRange {
+            from: &date,
+            to: &date,
+            filter: UsageFilter {
+                source: Some(UsageSource::Codex),
+                ..Default::default()
+            },
+        },
+        crate::model::usage::ExportAudience::Admin,
+        &labels,
+    );
+    assert_eq!(csv.trim_end().split("\r\n").count(), 2, "表头 + Codex 1 条");
+    assert!(csv.contains("gpt-6.3-astra"));
+    assert!(!csv.contains("claude-opus-4.6"));
+    cleanup_usage_path(&path);
 }
 
 /// 注入指定账号 / 模型 / 时间戳的记录，同步写入日汇总（input 100 / output 10）
@@ -2242,6 +2373,7 @@ async fn test_model_summaries_group_range_and_filter() {
             api_key_id: None,
             credential_id: Some(2),
             codex: None,
+            source: None,
             model: None,
         },
     );
@@ -2480,7 +2612,10 @@ async fn equal_timestamp_order_survives_out_of_order_insert_in_other_key() {
     let assert_csv = || {
         for scope in [
             ExportScope::ApiKey(1),
-            ExportScope::Credential(10),
+            ExportScope::Credential {
+                id: 10,
+                filter: Default::default(),
+            },
             ExportScope::DateRange {
                 from: "2026-10-01",
                 to: "2026-10-01",
@@ -3413,5 +3548,56 @@ async fn codex_requests_are_priced_with_codex_rates_not_the_claude_fallback() {
     assert!(item.is_codex);
     // 同一模型名走 Kiro 链路仍是原兜底价，不受影响
     assert!((calculate_cost("gpt-6.2-astra", 1_000_000, 100_000) - 4.5).abs() < 1e-9);
+    cleanup_usage_path(&path);
+}
+
+#[tokio::test]
+async fn test_credential_pagination_model_filter_monotonic_and_zero_match() {
+    use crate::model::usage::UsageFilter;
+    let path = temp_usage_path("cred_page_model_filter");
+    let tracker = UsageTracker::load(&path).unwrap();
+    // 按时间顺序插入，保持 monotonic_time 为真
+    inject_model_record_at(
+        &tracker,
+        7,
+        "claude-opus-4.6",
+        utc_at("2026-10-01T02:00:00Z"),
+        1.0,
+    );
+    inject_model_record_at(
+        &tracker,
+        7,
+        "claude-sonnet-4.5",
+        utc_at("2026-10-02T02:00:00Z"),
+        1.0,
+    );
+    inject_model_record_at(
+        &tracker,
+        7,
+        "claude-opus-4.6",
+        utc_at("2026-10-03T02:00:00Z"),
+        1.0,
+    );
+    assert!(tracker.records.read().is_monotonic());
+    let labels = HashMap::new();
+    let filter = UsageFilter {
+        model: Some(crate::model::usage::canonical_model_name("claude-opus-4-6")),
+        ..Default::default()
+    };
+    let page1 = tracker.get_records_paged_by_credential_filtered(7, 1, 1, &labels, &filter);
+    assert_eq!(page1.total, 2);
+    assert_eq!(page1.records.len(), 1);
+    // 页码越界 clamp 到末页
+    let page99 = tracker.get_records_paged_by_credential_filtered(7, 99, 1, &labels, &filter);
+    assert_eq!(page99.page, 2);
+    assert_eq!(page99.records[0].model, "claude-opus-4.6");
+    // 零匹配
+    let none = UsageFilter {
+        model: Some("nonexistent-model".to_string()),
+        ..Default::default()
+    };
+    let empty = tracker.get_records_paged_by_credential_filtered(7, 1, 1, &labels, &none);
+    assert_eq!(empty.total, 0);
+    assert!(empty.records.is_empty());
     cleanup_usage_path(&path);
 }

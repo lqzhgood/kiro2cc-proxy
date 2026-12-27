@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 import { useTranslation } from 'react-i18next'
-import { Activity, Coins, CreditCard, Hash, Wallet } from 'lucide-react'
+import { Activity, Coins, CreditCard, Hash, Sparkles, Wallet } from 'lucide-react'
 import {
   Delta,
   FootSep,
@@ -15,7 +15,7 @@ import {
   StatusDot,
 } from '@/components/metrics'
 import { QUOTA_TIER_THRESHOLDS } from '@/components/ui/progress'
-import { formatCredits } from '@/lib/locale'
+import { formatCompactToken, formatCredits } from '@/lib/locale'
 
 export interface AccountMetricsProps {
   /** 账号总数 */
@@ -38,10 +38,16 @@ export interface AccountMetricsProps {
   consumptionLimitTotal: number | null
   /** 今日调用次数；null = 日用量数据未加载 */
   todayRequests: number | null
-  /** 今日相对昨日的环比百分比；null = 无昨日基线 */
+  /** 今日调用相对昨日的环比百分比；null = 无昨日基线 */
   requestsDeltaPercent: number | null
   /** 最近 7 天调用次数（日期升序）；不足 2 点不渲染 sparkline */
   requestTrend: number[]
+  /** 今日输入 + 输出 tokens；null = 日用量数据未加载 */
+  todayTokens: number | null
+  /** 今日输入 tokens；null = 日用量数据未加载 */
+  todayInputTokens: number | null
+  /** 今日输出 tokens；null = 日用量数据未加载 */
+  todayOutputTokens: number | null
   /** 今日消耗 credits；null = 日用量数据未加载 */
   todayCredits: number | null
   /** 今日缓存命中率（%），口径 = cacheRead / input；null = 日用量数据未加载或今日无输入 tokens */
@@ -54,7 +60,7 @@ export interface AccountMetricsProps {
   cumulativeFailures: number
   /** 账号池累计失败率（百分比）；null = 尚无任何调用 */
   cumulativeFailureRate: number | null
-  /** 点击「今日调用」段进入日用量列表 */
+  /** 点击「今日调用」「今日 Tokens」或「今日消耗积分」段进入日用量列表 */
   onTodayClick: () => void
 }
 
@@ -72,7 +78,7 @@ function remainingStatusLabel(t: (k: string) => string, percent: number): string
   return t('credentials.metricRemainingStatusCritical')
 }
 
-/** 指标条（方案1 unified-card-bar）：账号池 / 全局剩余积分 / 全局消费积分 / 今日调用 / 今日消耗积分 */
+/** 指标条（方案1 unified-card-bar）：账号池 / 全局剩余积分 / 全局消费积分 / 今日调用 / 今日 Tokens / 今日消耗积分 */
 export function AccountMetrics({
   total,
   enabledCount,
@@ -86,6 +92,9 @@ export function AccountMetrics({
   todayRequests,
   requestsDeltaPercent,
   requestTrend,
+  todayTokens,
+  todayInputTokens,
+  todayOutputTokens,
   todayCredits,
   todayCacheRatePercent,
   creditsDeltaPercent,
@@ -101,8 +110,11 @@ export function AccountMetrics({
   const consumed = Number.isFinite(consumedCreditsTotal) ? consumedCreditsTotal! : null
   const usedCredits = Number.isFinite(todayCredits) ? todayCredits! : null
   const cacheRate = Number.isFinite(todayCacheRatePercent) ? todayCacheRatePercent! : null
+  const tokens = Number.isFinite(todayTokens) ? todayTokens! : null
+  const inputTokens = Number.isFinite(todayInputTokens) ? todayInputTokens! : null
+  const outputTokens = Number.isFinite(todayOutputTokens) ? todayOutputTokens! : null
   return (
-    <MetricsBar cols={5}>
+    <MetricsBar cols={6}>
       {/* 卡 1：账号池 */}
       <Metric label={t('credentials.metricPoolLabel')} icon={<Hash />}>
         <MetricBody>
@@ -197,7 +209,22 @@ export function AccountMetrics({
         </MetricFoot>
       </Metric>
 
-      {/* 卡 5：今日消耗积分（sparkline: ok；与「今日调用」同源于日用量接口，故共用同一跳转） */}
+      {/* 卡 5：今日 Tokens（与「今日调用」同源，共用 onTodayClick） */}
+      <Metric label={t('credentials.metricTokensLabel')} icon={<Sparkles />} onClick={onTodayClick}>
+        <MetricBody>
+          <MetricValue value={tokens === null ? '—' : formatCompactToken(tokens)} />
+        </MetricBody>
+        <MetricFoot className="truncate">
+          {inputTokens === null || outputTokens === null
+            ? '—'
+            : t('dailyStats.totalTokensHint', {
+                input: formatCompactToken(inputTokens),
+                output: formatCompactToken(outputTokens),
+              })}
+        </MetricFoot>
+      </Metric>
+
+      {/* 卡 6：今日消耗积分（sparkline: ok；与「今日调用」同源于日用量接口，故共用同一跳转） */}
       <Metric label={t('credentials.metricCreditsUsedLabel')} icon={<CreditCard />} onClick={onTodayClick}>
         <MetricBody>
           <MetricValue

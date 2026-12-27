@@ -8,8 +8,6 @@
 
 **🇺🇸 English** | **[🇨🇳 中文](README.md)**
 
-**If you find this project helpful, a Star would be much appreciated ^_^**
-
 ![Admin Panel](docs/assets/admin-panel.png)
 
 > **✅ Supported Models: Claude Sonnet 5.6 / Claude Sonnet 5.5 / Claude Sonnet 5 / Claude Sonnet 4.5 / Claude Sonnet 4.6 / Claude Opus 5.6 / Claude Opus 5.5 / Claude Opus 5 / Claude Opus 4.5 / Claude Opus 4.6 / Claude Opus 4.7 / Claude Opus 4.8 / Claude Haiku 5.5 / Claude Haiku 4.5 / Claude Fable 5.2 / Claude Fable 5.1 / DeepSeek 3.2 / GLM-5 / MiniMax M2.1 / MiniMax M2.5 / Qwen3-Coder-Next / Kimi K3 / Grok 4.7 / Amazon Ergo / GPT-5.6 Sol / GPT-5.6 Terra / GPT-5.6 Luna / GPT 6.2 Astra / GPT 6 Luna**
@@ -130,7 +128,7 @@ EOF
 ### Step 4: Add Kiro Accounts
 
 - Option 1 (recommended): start the service, open `http://127.0.0.1:8080/admin`, click **Add account** on the accounts page, then choose **Social sign-in (Google / GitHub)** or **Device code sign-in (AWS Builder ID / Enterprise)** and complete the browser authorization. The account is added automatically — no extra tools and no token copying required.
-- Option 2: use **KAM Account Import** to paste or drop the JSON exported by KAM (for existing KAM files or bulk migration).
+- Option 2: use **Import accounts** to select a pair of Kiro credential files or import a KAM export.
 - Option 3: create `credentials.json` directly — see [credentials.json Format](#credentialsjson-format).
 
 ### Step 5: Start and Connect Your Client
@@ -256,7 +254,7 @@ After the service starts, open the admin panel at `http://127.0.0.1:5678/admin` 
 - **Social sign-in (Google / GitHub)**: click **Add account** → **Social sign-in**. The Kiro authorization page opens in a new tab. After signing in, the browser lands on a `127.0.0.1:3128` address (it is expected not to load); paste the full URL from the address bar back into the dialog.
 - **Device code sign-in (AWS Builder ID / Enterprise)**: click **Add account** → **Device code sign-in**, pick the type and request a device code, then approve it on the page that opens. The dialog polls until sign-in completes.
 
-You can also click **KAM Account Import** to import a KAM export (single- or multi-account JSON, paste or drag in a file; accounts are created disabled and verified automatically).
+You can also click **Import accounts** to import a KAM export (single- or multi-account JSON, paste or drag in a file; accounts are created disabled and verified automatically).
 
 Alternatively, create `app/config/credentials.json` directly — see the "Getting Kiro Accounts" section.
 
@@ -362,7 +360,7 @@ After the service starts, open the admin panel at `http://127.0.0.1:5678/admin` 
 - **Social sign-in (Google / GitHub)**: click **Add account** → **Social sign-in**. The Kiro authorization page opens in a new tab. After signing in, the browser lands on a `127.0.0.1:3128` address (it is expected not to load); paste the full URL from the address bar back into the dialog.
 - **Device code sign-in (AWS Builder ID / Enterprise)**: click **Add account** → **Device code sign-in**, pick the type and request a device code, then approve it on the page that opens. The dialog polls until sign-in completes.
 
-You can also click **KAM Account Import** to import a KAM export (single- or multi-account JSON, paste or drag in a file; accounts are created disabled and verified automatically).
+You can also click **Import accounts** to import a KAM export (single- or multi-account JSON, paste or drag in a file; accounts are created disabled and verified automatically).
 
 Alternatively, create `app/config/credentials.json` directly — see the "Getting Kiro Accounts" section.
 
@@ -593,7 +591,17 @@ This is the shortest path — no Kiro IDE or KAM installation, and no token copy
 
 > 💡 Signing in twice with the same Kiro account is rejected with "account already exists" — accounts are deduplicated by both refreshToken and email.
 
-### Option 2: Export from Kiro Account Manager → Import via Admin Panel
+### Option 2: Import accounts in the admin panel
+
+#### Kiro credential files (IdC)
+
+Choose **Import accounts** in a trusted admin panel. Use HTTPS for remote deployments. Select only the two files for an account you are authorized to manage. Do not upload the entire cache directory.
+
+1. On the computer signed in to Kiro, open `%USERPROFILE%\.aws\sso\cache` (Windows) or `~/.aws/sso/cache` (macOS).
+2. Select or drop `kiro-auth-token.json`, then select the requested `<clientIdHash>.json` from the same directory. Keep its original filename. You can also select both files together.
+3. Once the browser pairs the files, click **Import** to submit one account. The server tries to discover a missing `profileArn`. If the quota check fails, the account stays disabled. Correct the configuration and retry verification without importing it again.
+
+#### Kiro Account Manager exports (KAM)
 
 > Suited for existing KAM export files or migrating many accounts at once. For day-to-day single-account setup, prefer the **Add account** feature above.
 
@@ -608,12 +616,12 @@ This is the shortest path — no Kiro IDE or KAM installation, and no token copy
 
 Follow the "Local Deployment" or "Server Deployment" section to start the service and confirm it is running.
 
-**Step 3: Import accounts with KAM Account Import**
+**Step 3: Import the KAM export**
 
 1. Open the admin panel: `http://127.0.0.1:5678/admin` (**replace with your server IP for server deployments**)
 2. **Log in with the `adminPsw` (Admin Password) configured in `config.json`**
 3. Go to the accounts management page
-4. Click **KAM Account Import**; the same entry supports both single-account and multi-account KAM export JSON
+4. Click **Import accounts**; the same entry supports both single-account and multi-account KAM export JSON
 5. **Paste** the exported JSON content into the input field, or **drag and drop** the `.json` file onto the page
 6. Click **Import**; accounts are created disabled, then the panel automatically runs quota verification
 7. Successfully verified accounts are enabled automatically; accounts that fail verification remain retained and disabled for configuration review
@@ -704,7 +712,7 @@ Lower `priority` value = higher priority. Up to 3 retries per account, 9 per req
 | `loadBalancingMode` | No | `priority` | `priority` (by priority) or `balanced` (round-robin) |
 | `maxRpmPerCredential` | No | `0` | **Deprecated**: legacy global per-account RPM limit. On the first start after upgrading, a value greater than `0` is written once to every account that has no `maxRpm` yet, then removed from `config.json`. Set it per account in "Credentials → Edit account" instead |
 | `forwardSuggestionMode` | No | `false` | Suggestion Mode input-prediction switch. With the default `false`, the proxy intercepts Claude Code's automatic full-context prediction request after each turn and returns an empty response without Token usage. `true` forwards it upstream to show input suggestions, but each turn incurs one additional full-context billed request. Override with `FORWARD_SUGGESTION_MODE` |
-| `clientTokenPassthrough` | No | `true` | Client token passthrough: `true` (default) reports returned `usage` fields 1:1 with real values; `false` displays values scaled by `0.6657`. It supports third-party clients that calculate context usage from returned usage values. Note: with `true`, Claude Code's auto-compact triggers at about 164K real context (about 246K with `false`); set `false` to keep the legacy trigger timing. Override with `CLIENT_TOKEN_PASSTHROUGH` |
+| `clientTokenScale` | No | `1` | Rounds scaled uncached input, cache reads and total cache writes up separately in Kiro responses. Splits the scaled write total between 5m and 1h in the original proportions. Range: 0.0001–10, up to four decimal places. Does not affect model windows, output or proxy billing. May affect client compaction and downstream billing. Startup precedence: `CLIENT_TOKEN_SCALE` > `CLIENT_TOKEN_PASSTHROUGH` > `clientTokenScale` > `clientTokenPassthrough` (legacy true/false map to 1/0.6657). |
 | `promptCacheAccounting` | No | `false` | Simulate prompt-cache accounting with Anthropic `cache_control` breakpoint rules. With `true`, `cache_read` / `cache_creation` (including the 5m/1h split) are derived from the request's breakpoints, the 20-block lookback window and TTLs, replacing the prefix estimate that counts everything before the last message as cache reads with zero writes. Requests without `cache_control` count as plain input (OpenAI-compatible endpoints use automatic prefix caching). The cache is isolated per API key (similar to Anthropic's workspace-level isolation) and keyed by the mapped Kiro model ID; the table is persisted to `prompt_cache.json` in the config directory and restored on restart. **This is a local simulation: it only brings the downstream billing split closer to Anthropic's accounting and does not reflect Kiro's actual cache hits or real cost (credits remain the source of truth).** Intended for downstream gateways that bill by usage. Override with `PROMPT_CACHE_ACCOUNTING` |
 | `promptCacheMinTokens` | No | `0` | Global override for the minimum cacheable prefix length (tokens). With `0` (default), Anthropic's per-model values apply: 512 for Opus 5.5 / Opus 5 / Sonnet 5.5 / Haiku 5.5 and similar, 2048 for Opus 4.7, 4096 for Opus 4.6 / Opus 4.5 / Haiku 4.5, and 1024 otherwise; a value `> 0` applies to all models. Override with `PROMPT_CACHE_MIN_TOKENS` |
 | `modelsOfficialAliases` | No | `false` | With `true`, `/v1/models` appends official hyphenated aliases after upstream dotted model IDs (e.g. `claude-opus-4.6` → `claude-opus-4-6`, plus dated IDs for the 4.5 generation), for downstream gateways that build model mappings from the list. Off by default to avoid duplicate entries in Claude Code's model picker. Override with `MODELS_OFFICIAL_ALIASES` |
@@ -733,7 +741,7 @@ Full example:
   "tlsBackend": "rustls",
   "loadBalancingMode": "priority",
   "forwardSuggestionMode": false,
-  "clientTokenPassthrough": true,
+  "clientTokenScale": 1,
   "thinkingAsText": true,
   "debugLogs": false
 }
@@ -746,7 +754,7 @@ After configuring `adminPsw`, the Admin settings page manages the following opti
 | Setting | `config.json` field | Behavior after saving |
 |---------|---------------------|-----------------------|
 | Suggestion Mode input suggestions | `forwardSuggestionMode` | Applies immediately |
-| Client token passthrough | `clientTokenPassthrough` | Applies immediately |
+| Client token reporting scale | `clientTokenScale` | Applies immediately to new requests |
 | Thinking-as-text display | `thinkingAsText` | Applies immediately to subsequent requests only |
 | Collapse thinking when done | `thinkingCollapse` | Applies immediately to subsequent requests only |
 | Session credits summary line | `showSessionCredits` | Applies immediately to subsequent requests only |
@@ -1057,12 +1065,12 @@ When `adminPsw` is configured, access the admin panel at `http://127.0.0.1:5678/
 Features:
 - View all account statuses (validity, failure count, etc.)
 - Add / delete accounts
-- Import one or multiple KAM accounts through **KAM Account Import** with automatic quota verification
+- Import one or multiple KAM accounts through **Import accounts** with automatic quota verification
 - Enable / disable individual accounts
 - Adjust account priority
 - Check account balance
 - Reset account failure state
-- **Settings → System prompts → Manage prompts**: Save multiple presets and assign one per API key. Claude Code and Codex terminals and recognized official editor clients share the selection. It replaces all client system instructions on the next request. Choose **Default** to restore client prompts. Other clients are unaffected. Do not store secrets: remote token counting and full request dumps can include the preset.
+- **Settings → Custom system prompts → Manage custom system prompts**: Save multiple presets and assign one per API key. Claude Code and Codex terminals and recognized official editor clients share the selection. It replaces all client system instructions on the next request. Choose **Default** to restore client prompts. Other clients are unaffected. Do not store secrets: remote token counting and full request dumps can include the preset.
 - **Documentation** page: client config generation (Claude Code / Codex CLI / OpenAI SDK / one-click CC Switch import), API reference and troubleshooting (examples auto-filled with the selected API key)
 
 **Admin API** (requires `x-api-key` or `Authorization: Bearer` header):

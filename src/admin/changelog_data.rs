@@ -69,6 +69,64 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn build_release_notes() -> Vec<ReleaseNote> {
     let mut notes = vec![
         ReleaseNote {
+            version: "3.6.17".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![Bilingual::new(
+                    "设置页支持自定义 Kiro 客户端输入和缓存 Token 上报比例（0.0001–10，默认 1），兼容原直通开关，保存后对新请求生效",
+                    "Set the input and cache token reporting scale for Kiro responses from 0.0001 to 10 (default 1). The legacy toggle is supported, and changes apply to new requests.",
+                )]),
+                improve_group(vec![Bilingual::new(
+                    "按 Kiro 公布的模型上下文窗口设置本地输入计量上限和空响应判断阈值，不裁剪请求内容",
+                    "Local input accounting and empty-response thresholds now follow Kiro's published model context windows without truncating requests.",
+                )]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复 Anthropic 和 OpenAI 接口误报 200K 输入上限的问题，OpenAI 接口在确认输入超限时返回 context_length_exceeded（#86）",
+                        "Fixed incorrect 200K input limits in Anthropic and OpenAI errors. OpenAI endpoints now report context_length_exceeded for confirmed input limit errors (#86).",
+                    ),
+                    Bilingual::new(
+                        "修复流式缓存读写量超过输入总量，以及缩放后 5m 和 1h 缓存写入分项与总量不一致的问题",
+                        "Fixed streaming cache reads and writes exceeding total input and ensured scaled 5m and 1h cache writes add up to the reported total.",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
+            version: "3.6.16".to_string(),
+            is_latest: false,
+            groups: vec![
+                feat_group(vec![
+                    Bilingual::new(
+                        "Codex 代理支持 Claude Code WebSearch 搜索并回传来源，对话页正确展示搜索与 API 来源",
+                        "The Codex proxy now supports WebSearch for Claude Code and returns search sources, and the playground displays search and API sources correctly",
+                    ),
+                    Bilingual::new(
+                        "账号管理按来源拆分 Kiro / Codex 统计，新增 Codex 今日使用百分比；账号筛选移至表头，明细页支持模型筛选并联动导出",
+                        "Account management separates Kiro and Codex statistics by source and adds today's usage percentage for Codex; account filters move to table headers, and detail pages support model filtering that also applies to exports",
+                    ),
+                    Bilingual::new(
+                        "进入模型列表时自动选中账号管理当前选中的 Kiro 或 Codex 标签",
+                        "Opening the model list now selects the same Kiro or Codex tab you chose in account management",
+                    ),
+                ]),
+                fix_group(vec![
+                    Bilingual::new(
+                        "修复 Kiro / Codex 今日指标串源，以及账号用量筛选、导出与分页过滤口径不一致的问题",
+                        "Fixed mixed Kiro and Codex today metrics and inconsistent filtering, export and pagination for account usage",
+                    ),
+                    Bilingual::new(
+                        "修复使用日志的 IP 归属地在缺少城市时只显示国家的问题，现回退显示省份",
+                        "Fixed usage log IP locations showing only the country when the city was missing; the province is now shown instead",
+                    ),
+                    Bilingual::new(
+                        "提升 13 个浅色主题主按钮文字的对比度，满足 WCAG AA",
+                        "Improved primary button text contrast in 13 light themes to meet WCAG AA",
+                    ),
+                ]),
+            ],
+        },
+        ReleaseNote {
             version: "3.6.15".to_string(),
             is_latest: false,
             groups: vec![

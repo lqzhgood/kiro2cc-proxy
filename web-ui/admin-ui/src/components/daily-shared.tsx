@@ -3,12 +3,12 @@ import { useId, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Activity,
+  Boxes,
   ChevronDown,
   Coins,
   Cpu,
   DollarSign,
   KeyRound,
-  Server,
   type LucideIcon,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -28,13 +28,13 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Metric, MetricFoot, MetricValue, MetricsBar } from '@/components/metrics'
-import { formatCost } from '@/components/usage-log-table'
+import { formatCost, type FilterOption } from '@/components/usage-log-table'
 import { useApiKeys, useCredentials } from '@/hooks/use-credentials'
 import { useCodexAccounts, useCodexEnabled } from '@/hooks/use-codex'
 import { codexLabel } from '@/lib/codex'
 import { accountLabel } from '@/lib/account-state'
 import { formatCompactToken, formatTokenCount, localeTag } from '@/lib/locale'
-import type { DailySummary } from '@/types/api'
+import type { DailySummary, UsageSource } from '@/types/api'
 
 /** 固定档区间天数（每日统计汇总页与使用日志页共用档位） */
 export const RANGE_DAYS: Record<'7' | '14' | '30', number> = { '7': 7, '14': 14, '30': 30 }
@@ -43,12 +43,6 @@ export const RANGE_DAYS: Record<'7' | '14' | '30', number> = { '7': 7, '14': 14,
 export interface CustomRange {
   from: string
   to: string
-}
-
-interface FilterOption {
-  id: number
-  label: string
-  serial: string
 }
 
 /** 单个过滤下拉：触发按钮显示当前选中项，菜单为「全部」+ 选项单选组 */
@@ -115,36 +109,31 @@ function FilterDropdown({
 }
 
 /**
- * 使用日志页与单日详情页共用的顶部过滤下拉组：按 API Key 与/或 账号过滤。
- * 两个维度可单独选择或同时组合过滤，默认「全部 API Key」与「全部账号」。
+ * 使用日志页与单日详情页共用的顶部过滤下拉组：按 API Key / 来源过滤。
+ * 账号过滤已移至请求日志表头的「账号」列下拉；credentialId / onCredentialChange
+ * 仅用于来源切换时清除不匹配的账号。
  */
 export function UsageFilterSelects({
   apiKeyId,
   onApiKeyChange,
   credentialId,
   onCredentialChange,
+  source,
+  onSourceChange,
 }: {
   apiKeyId: number | null
   onApiKeyChange: (id: number | null) => void
   credentialId: number | null
   onCredentialChange: (id: number | null) => void
+  source: UsageSource | null
+  onSourceChange: (source: UsageSource | null) => void
 }) {
   const { t } = useTranslation()
   const { data: apiKeys } = useApiKeys()
-  const { data: credentialsData } = useCredentials()
-  const { data: config } = useCodexEnabled()
-  const { data: codex } = useCodexAccounts(config?.enabled === true)
-  const codexOptions = config?.enabled ? (codex?.accounts ?? []).map(a => ({
-    id: -a.id, label: `Codex · ${codexLabel(a)}`, serial: `#${a.id}`,
-  })) : []
 
   const sortedKeys = useMemo(
     () => [...(apiKeys ?? [])].sort((a, b) => a.id - b.id),
     [apiKeys],
-  )
-  const sortedCredentials = useMemo(
-    () => [...(credentialsData?.credentials ?? [])].sort((a, b) => a.id - b.id),
-    [credentialsData?.credentials],
   )
 
   const selectedKey = apiKeyId !== null ? sortedKeys.find((k) => k.id === apiKeyId) : undefined
@@ -153,26 +142,25 @@ export function UsageFilterSelects({
       ? t('dailyStats.filterAllApiKeys')
       : selectedKey?.name || `#${String(apiKeyId).padStart(3, '0')}`
 
-  const selectedCredential =
-    credentialId !== null ? sortedCredentials.find((c) => c.id === credentialId) : undefined
-  const selectedAccountLabel =
-    credentialId === null
-      ? t('dailyStats.filterAllAccounts')
-      : credentialId < 0
-        ? codexOptions.find(c => c.id === credentialId)?.label ?? `Codex #${-credentialId}`
-      : selectedCredential
-        ? accountLabel(selectedCredential)
-        : `#${credentialId}`
-
   const keyOptions: FilterOption[] = sortedKeys.map((k) => {
     const serial = `#${String(k.id).padStart(3, '0')}`
     return { id: k.id, label: k.name || serial, serial }
   })
-  const accountOptions: FilterOption[] = sortedCredentials.map((c) => ({
-    id: c.id,
-    label: accountLabel(c),
-    serial: `#${c.id}`,
-  }))
+
+  const selectedSourceLabel =
+    source === 'kiro'
+      ? t('dailyStats.sourceKiro')
+      : source === 'codex'
+        ? t('dailyStats.sourceCodex')
+        : t('dailyStats.filterAllSources')
+
+  // 来源与账号属于同一维度：切换来源时清掉不匹配的账号（切换账号的反向联动在调用页处理）
+  const handleSourceChange = (next: UsageSource | null) => {
+    onSourceChange(next)
+    if (next === null || credentialId === null) return
+    const accountSource: UsageSource = credentialId < 0 ? 'codex' : 'kiro'
+    if (accountSource !== next) onCredentialChange(null)
+  }
 
   return (
     <>
@@ -185,17 +173,73 @@ export function UsageFilterSelects({
         options={keyOptions}
         onChange={onApiKeyChange}
       />
-      <FilterDropdown
-        icon={Server}
-        ariaLabel={t('dailyStats.filterAccountLabel')}
-        allLabel={t('dailyStats.filterAllAccounts')}
-        value={credentialId}
-        selectedLabel={selectedAccountLabel}
-        options={[...accountOptions, ...codexOptions]}
-        onChange={onCredentialChange}
-      />
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="outline"
+            className="max-w-[168px] gap-1.5 px-2.5 text-[12px]"
+            aria-label={`${t('dailyStats.filterSourceLabel')}: ${selectedSourceLabel}`}
+            title={selectedSourceLabel}
+          >
+            <Boxes
+              className={`!size-[13.5px] shrink-0 ${source !== null ? '!text-brand' : ''}`}
+              aria-hidden="true"
+            />
+            <span className={`truncate ${source !== null ? 'font-semibold text-ink' : ''}`}>
+              {selectedSourceLabel}
+            </span>
+            <ChevronDown className="!size-3 shrink-0 text-ink-3" aria-hidden="true" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="start"
+          className="max-h-[min(360px,60vh)] min-w-[188px] max-w-[260px] overflow-y-auto"
+        >
+          <DropdownMenuRadioGroup
+            value={source ?? 'all'}
+            onValueChange={(v) => handleSourceChange(v === 'all' ? null : (v as UsageSource))}
+          >
+            <DropdownMenuRadioItem value="all">
+              <span className="truncate">{t('dailyStats.filterAllSources')}</span>
+            </DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="kiro">
+              <span className="truncate">{t('dailyStats.sourceKiro')}</span>
+            </DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="codex">
+              <span className="truncate">{t('dailyStats.sourceCodex')}</span>
+            </DropdownMenuRadioItem>
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
     </>
   )
+}
+
+/**
+ * 账号过滤下拉选项：Kiro 凭据（正 ID）在前，已启用 Codex 账号（负 ID）在后，
+ * 与 UsageLogFilter.credentialId 的正负约定一致。
+ */
+export function useAccountFilterOptions(): FilterOption[] {
+  const { data: credentialsData } = useCredentials()
+  const { data: config } = useCodexEnabled()
+  const { data: codex } = useCodexAccounts(config?.enabled === true)
+  const sortedCredentials = useMemo(
+    () => [...(credentialsData?.credentials ?? [])].sort((a, b) => a.id - b.id),
+    [credentialsData?.credentials],
+  )
+  const kiroOptions: FilterOption[] = sortedCredentials.map((c) => ({
+    id: c.id,
+    label: accountLabel(c),
+    serial: `#${c.id}`,
+  }))
+  const codexOptions: FilterOption[] = config?.enabled
+    ? (codex?.accounts ?? []).map((a) => ({
+        id: -a.id,
+        label: `Codex · ${codexLabel(a)}`,
+        serial: `#${a.id}`,
+      }))
+    : []
+  return [...kiroOptions, ...codexOptions]
 }
 
 /** Credits 展示：不小于 1 万时用紧凑缩写，避免窄格内长整数溢出（与账号详情页 creditsText 同口径） */

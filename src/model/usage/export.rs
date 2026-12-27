@@ -14,8 +14,8 @@ use super::{UsageRecord, UsageTracker, get_k_ref};
 pub enum ExportScope<'a> {
     /// 单个 API Key 的全部明细
     ApiKey(u32),
-    /// 单个账号的全部明细
-    Credential(u64),
+    /// 单个账号的全部明细（可选按模型过滤）
+    Credential { id: u64, filter: super::UsageFilter },
     /// CST（UTC+8）日期闭区间 `[from, to]`（`YYYY-MM-DD`，两端含），可选按 API Key / 账号 / 模型过滤
     DateRange {
         from: &'a str,
@@ -284,7 +284,9 @@ impl UsageTracker {
         let matches_scope = |r: &UsageRecord| -> bool {
             match &scope {
                 ExportScope::ApiKey(id) => r.api_key_id == *id,
-                ExportScope::Credential(id) => r.credential_id == Some(*id),
+                ExportScope::Credential { id, filter } => {
+                    r.credential_id == Some(*id) && filter.matches_model(&r.model)
+                }
                 ExportScope::DateRange { from, to, filter } => {
                     if !filter.matches_record(r) {
                         return false;
@@ -305,7 +307,9 @@ impl UsageTracker {
             if records.is_monotonic() {
                 let list = match &scope {
                     ExportScope::ApiKey(id) => records.collect_by_key_newest_first(*id),
-                    ExportScope::Credential(id) => records.collect_by_credential_newest_first(*id),
+                    ExportScope::Credential { id, filter } => {
+                        records.collect_by_credential_newest_first(*id, filter)
+                    }
                     ExportScope::DateRange { .. } => {
                         let start_bound = utc_range.map(|(s, _)| s);
                         let mut out = Vec::new();
@@ -486,11 +490,45 @@ mod tests {
         ])
         .await;
         let emails = HashMap::from([(7u64, "a@example.com".to_string())]);
-        let csv =
-            tracker.export_records_csv(ExportScope::Credential(7), ExportAudience::Admin, &emails);
+        let csv = tracker.export_records_csv(
+            ExportScope::Credential {
+                id: 7,
+                filter: crate::model::usage::UsageFilter::default(),
+            },
+            ExportAudience::Admin,
+            &emails,
+        );
         let rows = lines(&csv);
         assert_eq!(rows.len(), 2);
         assert!(rows[1].contains(",7,a@example.com,"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 账号范围按模型过滤：有序路径只导出匹配模型的记录（含无过滤对照）
+    #[tokio::test]
+    async fn test_export_credential_scope_filters_by_model() {
+        let mut sonnet = record(1, Some(7), "2026-10-01T00:00:01Z");
+        sonnet.model = "claude-sonnet-4.5".to_string();
+        let (tracker, dir) = tracker_with(vec![
+            record(1, Some(7), "2026-10-01T00:00:00Z"),
+            sonnet,
+            record(1, Some(8), "2026-10-01T00:00:02Z"),
+        ])
+        .await;
+        let emails = HashMap::from([(7u64, "a@example.com".to_string())]);
+        let filter = crate::model::usage::UsageFilter {
+            model: Some(crate::model::usage::canonical_model_name("claude-opus-4-6")),
+            ..Default::default()
+        };
+        let csv = tracker.export_records_csv(
+            ExportScope::Credential { id: 7, filter },
+            ExportAudience::Admin,
+            &emails,
+        );
+        let rows = lines(&csv);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].contains("claude-opus-4.6"));
+        assert!(!csv.contains("claude-sonnet-4.5"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! Codex 账号数据与存储：账号字段、用量窗口、请求统计，以及落盘到 `codex_accounts.json` 的账号池。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -38,9 +38,64 @@ pub struct CodexUsage {
     /// 当下「可应用」的重置次数（未触限时上游返回 0）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applicable_reset_credits: Option<u32>,
+    /// 每个本地自然日（YYYY-MM-DD）最后观测到的 7d 已用百分比
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub daily_percent_7d: BTreeMap<String, f64>,
+    /// 最近一次观测到 7d 窗口重置的本地日期（YYYY-MM-DD）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_day_7d: Option<String>,
 }
 
 impl CodexUsage {
+    /// 记录当日最新的 7d 已用百分比，并只保留最近 8 天采样
+    pub fn record_daily_percent_7d(&mut self, percent: f64, now: DateTime<Utc>) {
+        if !percent.is_finite() {
+            return;
+        }
+        let today = local_date(now);
+        self.daily_percent_7d.insert(today.clone(), percent);
+        let cutoff = local_date(now - chrono::Duration::days(7));
+        self.daily_percent_7d
+            .retain(|day, _| day.as_str() >= cutoff.as_str());
+        if self
+            .reset_day_7d
+            .as_deref()
+            .is_some_and(|day| day < cutoff.as_str())
+        {
+            self.reset_day_7d = None;
+        }
+    }
+
+    /// 写入周窗口新快照前调用：百分比回落或已达重置时刻时，记录当日发生过重置
+    pub fn note_weekly_snapshot(&mut self, percent: f64, now: DateTime<Utc>) {
+        if !percent.is_finite() {
+            return;
+        }
+        let reset_seen = self.percent_7d.is_some_and(|previous| percent < previous)
+            || self.reset_7d_at.is_some_and(|reset| reset <= now);
+        if reset_seen {
+            self.reset_day_7d = Some(local_date(now));
+        }
+        self.record_daily_percent_7d(percent, now);
+    }
+
+    /// 今日使用百分比：以今日之前最近一次观测为基线；当日已重置取今日最新；无基线返回 None
+    pub fn today_used_percent_7d(&self, today: &str) -> Option<f64> {
+        let latest = *self.daily_percent_7d.get(today)?;
+        if self.reset_day_7d.as_deref() == Some(today) {
+            return Some(latest);
+        }
+        let (_, previous) = self
+            .daily_percent_7d
+            .range(..today.to_string())
+            .next_back()?;
+        Some(if latest >= *previous {
+            latest - *previous
+        } else {
+            latest
+        })
+    }
+
     /// 任一窗口已用满且重置时间在未来：账号暂时不可调度
     fn exhausted_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         [
@@ -79,6 +134,10 @@ impl CodexStats {
             self.today_tokens = 0;
         }
     }
+}
+
+fn local_date(now: DateTime<Utc>) -> String {
+    now.with_timezone(&Local).format("%Y-%m-%d").to_string()
 }
 
 /// 持久化的 Codex 账号
@@ -442,6 +501,80 @@ mod tests {
         assert_eq!(saved.stats.today_tokens, 15);
         assert_eq!(saved.last_error.as_deref(), Some("boom"));
         assert_eq!(reloaded.upsert(account("n@x.com")).id, a.id + 1);
+    }
+
+    #[test]
+    fn daily_percent_7d_tracks_latest_per_day_and_handles_reset() {
+        let mut usage = CodexUsage::default();
+        let day1 = DateTime::parse_from_rfc3339("2026-12-21T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let day2 = DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        usage.record_daily_percent_7d(40.0, day1);
+        usage.record_daily_percent_7d(46.0, day1);
+        assert_eq!(usage.daily_percent_7d.len(), 1);
+        // 首次采样没有昨日基线，不把整窗累计当作今日使用量
+        assert_eq!(usage.today_used_percent_7d(&local_date(day1)), None);
+
+        usage.record_daily_percent_7d(52.0, day2);
+        assert_eq!(usage.today_used_percent_7d(&local_date(day2)), Some(6.0));
+
+        // 当日重置后再次升高：仍应以今日最新值作为今日使用量
+        usage.percent_7d = Some(52.0);
+        usage.note_weekly_snapshot(5.0, day2);
+        assert_eq!(
+            usage.reset_day_7d.as_deref(),
+            Some(local_date(day2).as_str())
+        );
+        usage.note_weekly_snapshot(52.0, day2);
+        assert_eq!(usage.today_used_percent_7d(&local_date(day2)), Some(52.0));
+        assert_eq!(usage.today_used_percent_7d("2099-01-01"), None);
+    }
+
+    #[test]
+    fn daily_percent_7d_uses_latest_prior_observation_as_baseline() {
+        let mut usage = CodexUsage::default();
+        let day1 = DateTime::parse_from_rfc3339("2026-12-21T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let day3 = DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        usage.record_daily_percent_7d(46.0, day1);
+        usage.record_daily_percent_7d(52.0, day3);
+        // 中间缺一天时以最近一次观测为基线，而非把整窗累计当今日增量
+        assert_eq!(usage.today_used_percent_7d(&local_date(day3)), Some(6.0));
+
+        // 无任何历史基线时返回 None
+        let first = DateTime::parse_from_rfc3339("2026-12-24T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut fresh = CodexUsage::default();
+        fresh.record_daily_percent_7d(30.0, first);
+        assert_eq!(fresh.today_used_percent_7d(&local_date(first)), None);
+    }
+
+    #[test]
+    fn daily_percent_7d_prunes_old_samples_and_survives_reload() {
+        let store = store();
+        let a = store.upsert(account("a@x.com"));
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(10);
+        let today = local_date(now);
+        store.update(a.id, |a| {
+            a.usage.record_daily_percent_7d(10.0, old);
+            a.usage.record_daily_percent_7d(33.0, now);
+        });
+        let pruned = store.get(a.id).unwrap();
+        assert!(!pruned.usage.daily_percent_7d.contains_key(&local_date(old)));
+        assert_eq!(pruned.usage.daily_percent_7d.get(&today), Some(&33.0));
+        store.flush().unwrap();
+        let reloaded = AccountStore::load(store.path.clone()).unwrap();
+        let saved = reloaded.get(a.id).unwrap();
+        assert_eq!(saved.usage.daily_percent_7d.get(&today), Some(&33.0));
+        assert_eq!(saved.usage.today_used_percent_7d(&today), None);
     }
 
     #[test]
