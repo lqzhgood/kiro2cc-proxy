@@ -57,6 +57,8 @@ pub struct UsageRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex: Option<CodexRequest>,
     /// 模型名称
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
     pub model: String,
     /// 输入 tokens
     pub input_tokens: i32,
@@ -727,6 +729,7 @@ impl UsageTracker {
         };
         let mut records = self.records.write();
         let record = UsageRecord {
+            requested_model: crate::model_mappings::requested_model(),
             api_key_id,
             credential_id,
             codex_account_label,

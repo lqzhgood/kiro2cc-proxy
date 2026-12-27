@@ -248,6 +248,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
             get(download_key_usage_records),
         )
         .route("/models", get(get_admin_models))
+        .route(
+            "/model-mappings",
+            get(crate::model_mappings::list).put(crate::model_mappings::save),
+        )
         .route("/changelog", get(get_changelog))
         .route("/rpm", get(get_rpm))
         .route("/usage/daily", get(get_daily_usage))

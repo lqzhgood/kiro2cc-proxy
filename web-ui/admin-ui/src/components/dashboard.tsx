@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
-import {Server, Key, Settings, BarChart2, ScrollText, Boxes, Palette, Menu, MessageSquare} from 'lucide-react'
+import {Server, Key, Settings, BarChart2, ScrollText, Boxes, ArrowRightLeft, Palette, Menu, MessageSquare} from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from '@/lib/toast'
 import { useTranslation } from 'react-i18next'
@@ -27,6 +27,7 @@ import { useNowTick } from '@/hooks/use-now-tick'
 import type { CustomRange } from '@/components/daily-shared'
 import { DailyStatsPage, type RangeKey } from '@/components/daily-stats-page'
 import { DailySummaryPage, type SummaryRangeKey } from '@/components/daily-summary-page'
+import { ModelMappingsPage } from './model-mappings-page'
 import { ModelListPage } from '@/components/model-list-page'
 import { TestConnectionDialog } from '@/components/test-connection-dialog'
 import { AccountUsageDialog } from '@/components/account-usage-dialog'
@@ -65,7 +66,7 @@ interface DashboardProps {
 export function Dashboard({ onLogout }: DashboardProps) {
   const { t } = useTranslation()
   const { theme, toggleTheme } = useTheme()
-  const [activeTab, setActiveTab] = useState<'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'chat' | 'changelog' | 'theme' | 'docs' | 'prompts'>('credentials')
+  const [activeTab, setActiveTab] = useState<'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'mappings' | 'chat' | 'changelog' | 'theme' | 'docs' | 'prompts'>('credentials')
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed)
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true,
@@ -858,6 +859,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
         { key: 'apikeys', label: 'API Keys', icon: Key, count: apiKeys && apiKeys.length > 0 ? apiKeys.length : undefined, active: activeTab === 'apikeys', onClick: () => { setActiveTab('apikeys'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'daily', label: t('dashboard.navDailyStats'), icon: BarChart2, count: undefined, active: dailyView !== null, onClick: () => { resetDailyStatsView(); setDailyFromSidebar(true) } },
         { key: 'models', label: t('dashboard.navModels'), icon: Boxes, count: undefined, active: activeTab === 'models', onClick: () => { setActiveTab('models'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
+        { key: 'mappings', label: t('mappings.title'), icon: ArrowRightLeft, count: undefined, active: activeTab === 'mappings', onClick: () => { setActiveTab('mappings'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
         { key: 'chat', label: t('dashboard.navChat'), icon: MessageSquare, count: undefined, active: activeTab === 'chat', onClick: () => { setActiveTab('chat'); setDetailKeyId(null); setDetailCredentialId(null); setDailyView(null) } },
       ],
     },
@@ -945,6 +947,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
           />
         ) : activeTab === 'models' ? (
           <ModelListPage />
+        ) : activeTab === 'mappings' ? (
+          <ModelMappingsPage />
         ) : activeTab === 'chat' ? (
           <PlaygroundPage />
         ) : activeTab === 'changelog' ? (

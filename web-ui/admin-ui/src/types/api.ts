@@ -343,6 +343,7 @@ export interface RpmSnapshot {
 
 // 单条原始请求记录
 export interface UsageRecord {
+  requestedModel?: string
   /** API Key ID（0 表示主密钥） */
   apiKeyId?: number
   /** API Key 名称（仅管理端返回） */

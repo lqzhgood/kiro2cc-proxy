@@ -1148,6 +1148,7 @@ mod tests {
     ) {
         use crate::model::usage::UsageRecord;
         tracker.records.write().push(UsageRecord {
+            requested_model: None,
             api_key_id: 1,
             credential_id,
             codex_account_label: None,
@@ -1486,6 +1487,7 @@ mod tests {
         let (state, tracker, _guard) = admin_state_with_usage_tracker();
         let insert = |api_key_id: u32, credential_id: Option<u64>, at: &str, cost: f64| {
             let rec = crate::model::usage::UsageRecord {
+                requested_model: None,
                 api_key_id,
                 credential_id,
                 codex_account_label: None,
@@ -1626,6 +1628,7 @@ mod tests {
         let (state, tracker, _guard) = admin_state_with_usage_tracker();
         let insert = |model: &str, at: &str, cost: f64| {
             let rec = crate::model::usage::UsageRecord {
+                requested_model: None,
                 api_key_id: 1,
                 credential_id: Some(7),
                 codex_account_label: None,

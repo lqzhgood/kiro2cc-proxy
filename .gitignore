@@ -1,6 +1,7 @@
 /target
 /AGENTS.md
 /config.json
+model-mappings.json
 /credentials.json
 /.idea
 /test.json

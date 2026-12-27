@@ -43,6 +43,7 @@ pub fn stream_response<T: Translator>(
     done: impl FnOnce(StreamOutcome) + Send + 'static,
 ) -> Body {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+    let requested = crate::model_mappings::requested_model();
     tokio::spawn(async move {
         let mut parser = SseParser::new();
         let mut upstream = response.bytes_stream();
@@ -97,12 +98,17 @@ pub fn stream_response<T: Translator>(
                 }
             }
         }
-        done(StreamOutcome {
+        let outcome = StreamOutcome {
             usage: translator.usage(),
             first_token_ms,
             error,
             client_aborted: client_gone && !translator.terminated(),
-        });
+        };
+        if let Some(source) = requested {
+            crate::model_mappings::SOURCE.sync_scope(source, || done(outcome));
+        } else {
+            done(outcome);
+        }
     });
     Body::from_stream(futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))

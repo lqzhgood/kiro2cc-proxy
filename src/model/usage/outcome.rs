@@ -117,6 +117,7 @@ impl UsageTracker {
             protocol,
         } = options;
         self.push_record(UsageRecord {
+            requested_model: crate::model_mappings::requested_model(),
             api_key_id,
             credential_id,
             codex_account_label: None,

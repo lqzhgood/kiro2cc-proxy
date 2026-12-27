@@ -5,7 +5,7 @@ import { isCancelledError, type QueryClient } from '@tanstack/react-query'
 import { getCredentialBalance } from '@/api/credentials'
 import type { BalanceResponse, CredentialStatusItem } from '@/types/api'
 
-type DashboardTab = 'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'chat' | 'changelog' | 'theme' | 'docs' | 'prompts'
+type DashboardTab = 'credentials' | 'apikeys' | 'settings' | 'logs' | 'models' | 'mappings' | 'chat' | 'changelog' | 'theme' | 'docs' | 'prompts'
 
 interface UseBalanceFetcherParams {
   credentials: CredentialStatusItem[] | undefined

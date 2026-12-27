@@ -14,6 +14,7 @@ mod kiro;
 mod log_capture;
 mod logging;
 mod model;
+mod model_mappings;
 mod openai;
 #[cfg(test)]
 mod perf_bench;
@@ -452,6 +453,7 @@ async fn main() {
         anthropic_app_state = anthropic_app_state.with_usage_tracker(tracker.clone());
     }
 
+    model_mappings::init(std::path::Path::new(&config_path));
     let anthropic_app = anthropic::create_router_with_provider_and_state(
         anthropic_app_state,
         Some(kiro_provider.clone()),

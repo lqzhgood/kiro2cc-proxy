@@ -69,6 +69,7 @@ fn build_router(state: AppState) -> Router {
         // OpenAI 兼容端点：翻译后复用 post_messages 的完整下游链路
         .route("/chat/completions", post(post_chat_completions))
         .route("/responses", post(post_responses))
+        .layer(middleware::from_fn(crate::model_mappings::apply))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -79,6 +80,7 @@ fn build_router(state: AppState) -> Router {
     let cc_v1_routes = Router::new()
         .route("/messages", post(post_messages_cc))
         .route("/messages/count_tokens", post(count_tokens))
+        .layer(middleware::from_fn(crate::model_mappings::apply))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

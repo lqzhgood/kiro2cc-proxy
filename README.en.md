@@ -1007,6 +1007,12 @@ Authorization: Bearer your-api-key
 
 ## 🗺️ Model Mapping
 
+Use **/admin → Model mappings** to add, edit, toggle or delete global rules. Changes take effect immediately and persist in `model-mappings.json` beside the main configuration file.
+
+The proxy matches the full model ID once before routing. With both `A → B` and `B → C`, a request for `A` follows the normal path for `B`. The client still sees `A`, while usage and billing follow the actual model. Configure `A-thinking` separately. Rules leave `/v1/models` unchanged.
+
+### Built-in mappings
+
 Any model name containing the following keywords is automatically mapped to the corresponding Kiro model:
 
 | Request model name (keyword) | Kiro model used |

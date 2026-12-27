@@ -288,7 +288,7 @@ export function UsageLogTable({
                   </td>
                   <td className={`${CELL} text-[11.5px]`}>
                     <div className="flex flex-col items-start gap-px">
-                      <span className={`font-mono ${getModelColor(record.model)}`}>{record.model}</span>
+                      <span className={`font-mono ${getModelColor(record.model)}`}>{record.requestedModel && record.requestedModel + ' → '}{record.model}</span>
                       {(record.isStream != null || record.effort || record.protocol) && (
                         <div className="flex items-center gap-1">
                           {record.protocol && (

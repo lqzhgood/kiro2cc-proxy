@@ -187,6 +187,7 @@ async fn test_record_effort_persisted_and_none_fallback() {
 fn test_usage_record_duration_serde_compat() {
     // 新字段序列化：camelCase + None 时省略
     let record = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id: 1,
         credential_id: None,
         codex_account_label: None,
@@ -241,6 +242,7 @@ fn test_usage_record_duration_serde_compat() {
 fn test_usage_record_thinking_token_serde_compat() {
     // Some 值序列化为 camelCase thinkingTokenCount
     let record = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id: 1,
         credential_id: None,
         codex_account_label: None,
@@ -339,6 +341,7 @@ fn inject_record_at_with_protocol(
     protocol: Option<&str>,
 ) {
     let record = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id: 1,
         credential_id: None,
         codex_account_label: None,
@@ -378,6 +381,7 @@ fn inject_key_record_at(
     credits_used: Option<f64>,
 ) {
     let record = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id,
         credential_id,
         codex_account_label: None,
@@ -424,6 +428,7 @@ fn inject_credential_record_at(
     credits_used: Option<f64>,
 ) {
     let record = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id: 1,
         credential_id: Some(credential_id),
         codex_account_label: None,
@@ -984,6 +989,7 @@ async fn test_daily_aggregate_backfilled_from_records_when_file_missing() {
     let records: Vec<crate::model::usage::UsageRecord> = seed_records
         .iter()
         .map(|(t, c)| crate::model::usage::UsageRecord {
+            requested_model: None,
             api_key_id: 1,
             credential_id: Some(5),
             codex_account_label: None,
@@ -2150,6 +2156,7 @@ fn inject_model_record_at(
     credits_used: f64,
 ) {
     let record = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id: 1,
         credential_id: Some(credential_id),
         codex_account_label: None,
@@ -2647,6 +2654,7 @@ fn push_full_record(
     outcome: Option<&str>,
 ) {
     let record = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id,
         credential_id,
         codex_account_label: None,

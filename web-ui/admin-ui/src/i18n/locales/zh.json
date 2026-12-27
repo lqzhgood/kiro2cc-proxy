@@ -1,4 +1,22 @@
 {
+  "mappings": {
+    "title": "模型映射",
+    "hint": "按完整模型 ID 精确匹配，只替换一次。保存后对所有用户生效。",
+    "source": "来源模型 ID",
+    "target": "目标模型 ID",
+    "add": "新增映射",
+    "save": "保存",
+    "cancel": "取消",
+    "edit": "编辑",
+    "delete": "删除",
+    "enabled": "启用",
+    "empty": "暂无映射",
+    "invalid": "来源不能重复，目标不能与来源相同。",
+    "confirm": "确认删除 {{source}} 的映射？",
+    "retry": "加载失败，点击重试",
+    "failed": "保存失败",
+    "conflict": "规则已被其他管理员修改，请刷新后重试。"
+  },
   "common": {
     "loading": "加载中...",
     "save": "保存",

@@ -53,6 +53,7 @@ impl UsageTracker {
                     .map(|cu| r.estimated_cost * get_k_ref(&r.model) - cu);
                 let is_codex = r.codex.is_some();
                 UsageRecordItem {
+                    requested_model: r.requested_model,
                     api_key_id: r.api_key_id,
                     api_key_name: None,
                     api_key_masked: None,
@@ -124,6 +125,8 @@ pub struct UsageRecordItem {
     pub api_key_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_masked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
     pub model: String,
     pub input_tokens: i32,
     pub output_tokens: i32,
@@ -232,6 +235,7 @@ impl UsageTracker {
                     .map(|cu| r.estimated_cost * get_k_ref(&r.model) - cu);
                 let is_codex = r.codex.is_some();
                 UsageRecordItem {
+                    requested_model: r.requested_model,
                     api_key_id: r.api_key_id,
                     api_key_name: None,
                     api_key_masked: None,

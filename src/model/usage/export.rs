@@ -378,6 +378,7 @@ mod tests {
 
     fn record(api_key_id: u32, credential_id: Option<u64>, created_at: &str) -> UsageRecord {
         UsageRecord {
+            requested_model: None,
             api_key_id,
             credential_id,
             codex_account_label: None,

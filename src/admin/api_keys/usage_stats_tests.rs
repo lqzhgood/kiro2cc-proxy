@@ -62,6 +62,7 @@ async fn codex_today_returns_one_calendar_day() {
 async fn test_credential_usage_stats_days_validation_and_503() {
     let (state, tracker, _guard) = admin_state_with_usage_tracker();
     let rec = crate::model::usage::UsageRecord {
+        requested_model: None,
         api_key_id: 1,
         credential_id: Some(7),
         codex_account_label: None,
@@ -166,6 +167,7 @@ async fn test_credential_usage_stats_fills_api_key_name_and_masking() {
         (99, "2026-10-02T05:00:00Z"),
     ] {
         let rec = UsageRecord {
+            requested_model: None,
             api_key_id,
             credential_id: Some(7),
             codex_account_label: None,
@@ -257,6 +259,7 @@ async fn test_usage_records_fill_api_key_metadata_and_pricing() {
         (1, "gpt-6.3-astra", "2026-10-02T05:00:00Z"),
     ] {
         let rec = UsageRecord {
+            requested_model: None,
             api_key_id,
             credential_id: Some(7),
             codex_account_label: None,

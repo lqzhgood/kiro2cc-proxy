@@ -1,4 +1,22 @@
 {
+  "mappings": {
+    "title": "Model mappings",
+    "hint": "Exact model IDs only. Rules apply once to all users as soon as you save.",
+    "source": "Source model ID",
+    "target": "Target model ID",
+    "add": "Add mapping",
+    "save": "Save",
+    "cancel": "Cancel",
+    "edit": "Edit",
+    "delete": "Delete",
+    "enabled": "Enabled",
+    "empty": "No mappings yet",
+    "invalid": "Use a unique source and a different target.",
+    "confirm": "Delete the mapping for {{source}}?",
+    "retry": "Load failed. Retry",
+    "failed": "Save failed",
+    "conflict": "Rules have changed. Refresh and try again."
+  },
   "common": {
     "loading": "Loading...",
     "save": "Save",
