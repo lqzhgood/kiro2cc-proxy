@@ -2,6 +2,7 @@
   "mappings": {
     "title": "Model mappings",
     "hint": "Exact model IDs only. Rules apply once to all users as soon as you save.",
+    "chooseSource": "Select a source model",
     "source": "Source model ID",
     "target": "Target model ID",
     "add": "Add mapping",

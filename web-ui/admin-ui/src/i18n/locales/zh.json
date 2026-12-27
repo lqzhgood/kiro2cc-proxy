@@ -2,6 +2,7 @@
   "mappings": {
     "title": "模型映射",
     "hint": "按完整模型 ID 精确匹配，只替换一次。保存后对所有用户生效。",
+    "chooseSource": "请选择来源模型",
     "source": "来源模型 ID",
     "target": "目标模型 ID",
     "add": "新增映射",
