@@ -9,7 +9,6 @@ import { toast } from '@/lib/toast'
 import { Card } from './ui/card'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
-import { Select } from './ui/select'
 
 type Rule = { source: string; target: string; enabled: boolean }
 const key = ['model-mappings']
@@ -66,17 +65,13 @@ export function ModelMappingsPage() {
         <fieldset disabled={save.isPending} className="flex flex-wrap items-end gap-3">
           <label className="min-w-48 flex-1 space-y-2 text-sm font-medium">
             <span>{t('mappings.source')}</span>
-            <Select required name="source" defaultValue={editing?.source ?? ''}>
-              <option value="" disabled>{t('mappings.chooseSource')}</option>
-              {editing && !ids.has(editing.source) && <option value={editing.source}>{editing.source}</option>}
-              {[...ids].map(id => <option key={id} value={id}>{id}</option>)}
-            </Select>
+            <Input required name="source" defaultValue={editing?.source} list="model-ids" />
           </label>
           <label className="min-w-48 flex-1 space-y-2 text-sm font-medium">
             <span>{t('mappings.target')}</span>
-            <Input required name="target" defaultValue={editing?.target} list="target-models" />
+            <Input required name="target" defaultValue={editing?.target} list="model-ids" />
           </label>
-          <datalist id="target-models">{[...ids].map(id => <option key={id} value={id} />)}</datalist>
+          <datalist id="model-ids">{[...ids].map(id => <option key={id} value={id} />)}</datalist>
           <Button type="submit">{t(editing ? 'mappings.save' : 'mappings.add')}</Button>
           {editing && <Button type="button" variant="outline" onClick={() => setEditing(undefined)}>{t('mappings.cancel')}</Button>}
         </fieldset>
